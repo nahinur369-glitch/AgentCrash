@@ -1,26 +1,256 @@
 @import "tailwindcss";
 
 :root {
-  --background: #ffffff;
-  --foreground: #171717;
+  --bg-void: #050714;
+  --bg-surface: #090f23;
+  --bg-surface-deep: #070b1a;
+  --bg-surface-selected: #0d1d42;
+  --text-primary: #f6f8fc;
+  --text-secondary: #8d9ec0;
+  --text-muted: #5d6f91;
+  --accent-cyan: #4db8ff;
+  --accent-blue: #256bd1;
+  --accent-blue-bright: #5ea1ff;
+  --status-pass: #38d69a;
+  --status-fail: #f24865;
+  --status-amber: #dca048;
+  --border-subtle: rgba(112, 149, 219, 0.17);
+  --border-active: rgba(82, 152, 255, 0.65);
 }
 
 @theme inline {
-  --color-background: var(--background);
-  --color-foreground: var(--foreground);
-  --font-sans: var(--font-geist-sans);
-  --font-mono: var(--font-geist-mono);
+  --color-background: var(--bg-void);
+  --color-foreground: var(--text-primary);
+  --font-sans: var(--font-geist-sans), system-ui, -apple-system, sans-serif;
+  --font-mono: var(--font-geist-mono), ui-monospace, SFMono-Regular, monospace;
+  --font-serif: var(--font-cormorant), Georgia, "Times New Roman", serif;
 }
 
-@media (prefers-color-scheme: dark) {
-  :root {
-    --background: #0a0a0a;
-    --foreground: #ededed;
-  }
+* {
+  box-sizing: border-box;
+}
+
+html {
+  background-color: #050714;
+  color: var(--text-primary);
+  scroll-behavior: smooth;
 }
 
 body {
-  background: var(--background);
-  color: var(--foreground);
-  font-family: Arial, Helvetica, sans-serif;
+  background-color: #050714;
+  color: var(--text-primary);
+  font-family: var(--font-sans);
+  overflow-x: hidden;
+  selection-background-color: rgba(37, 107, 209, 0.35);
+}
+
+::selection {
+  background: rgba(56, 189, 248, 0.25);
+  color: #ffffff;
+}
+
+/* Soft overhead blue spotlight */
+.act-spotlight {
+  background:
+    radial-gradient(
+      ellipse 64% 40% at 50% -4%,
+      rgba(34, 92, 214, 0.26) 0%,
+      rgba(22, 68, 162, 0.11) 44%,
+      rgba(5, 7, 20, 0) 78%
+    );
+}
+
+/* Faint curved reflective floor at bottom of viewport */
+.act-reflective-floor {
+  background:
+    radial-gradient(
+      ellipse 110% 58% at 50% 108%,
+      rgba(24, 54, 128, 0.22) 0%,
+      rgba(10, 20, 48, 0.42) 38%,
+      rgba(5, 7, 20, 0) 75%
+    );
+}
+
+.act-floor-horizon {
+  border-top: 1px solid rgba(94, 161, 255, 0.09);
+  border-radius: 50% 50% 0 0 / 28px 28px 0 0;
+  background: linear-gradient(
+    180deg,
+    rgba(16, 33, 76, 0.18) 0%,
+    rgba(6, 10, 24, 0.52) 48%,
+    rgba(5, 7, 20, 0.96) 100%
+  );
+}
+
+/* Elevated surfaces */
+.act-panel {
+  background: linear-gradient(
+    180deg,
+    rgba(12, 19, 43, 0.88) 0%,
+    rgba(8, 12, 29, 0.94) 100%
+  );
+  border: 1px solid var(--border-subtle);
+  box-shadow:
+    inset 0 1px 0 rgba(164, 202, 255, 0.07),
+    0 24px 60px -24px rgba(0, 0, 0, 0.72);
+  backdrop-filter: blur(12px);
+}
+
+.act-panel-inner {
+  background: linear-gradient(
+    180deg,
+    rgba(15, 24, 54, 0.72) 0%,
+    rgba(10, 16, 37, 0.78) 100%
+  );
+  border: 1px solid rgba(112, 149, 219, 0.16);
+}
+
+.act-panel-selected {
+  background: linear-gradient(
+    180deg,
+    rgba(17, 36, 80, 0.84) 0%,
+    rgba(11, 24, 56, 0.88) 100%
+  );
+  border: 1px solid var(--border-active);
+  box-shadow:
+    inset 0 1px 0 rgba(147, 197, 253, 0.16),
+    0 12px 32px -12px rgba(29, 78, 216, 0.35);
+}
+
+/* Spaced typography utilities */
+.act-eyebrow {
+  font-size: 0.6875rem;
+  line-height: 1.2;
+  letter-spacing: 0.23em;
+  text-transform: uppercase;
+  font-weight: 600;
+  color: var(--accent-cyan);
+}
+
+.act-label {
+  font-size: 0.6875rem;
+  line-height: 1.2;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  font-weight: 500;
+  color: var(--text-secondary);
+}
+
+/* Primary button */
+.act-btn-primary {
+  background: linear-gradient(180deg, #2b74df 0%, #2161c2 100%);
+  border: 1px solid rgba(120, 180, 255, 0.68);
+  color: #ffffff;
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.2),
+    0 10px 28px -8px rgba(37, 107, 209, 0.55);
+  transition:
+    transform 180ms cubic-bezier(0.2, 0.8, 0.2, 1),
+    box-shadow 180ms ease,
+    filter 180ms ease;
+}
+
+.act-btn-primary:hover:not(:disabled) {
+  transform: translateY(-1px);
+  filter: brightness(1.07);
+  box-shadow:
+    inset 0 1px 0 rgba(255, 255, 255, 0.28),
+    0 14px 34px -8px rgba(59, 130, 246, 0.7);
+}
+
+.act-btn-primary:active:not(:disabled) {
+  transform: translateY(0);
+}
+
+.act-btn-primary:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.act-btn-ghost {
+  background: rgba(15, 24, 52, 0.72);
+  border: 1px solid rgba(112, 149, 219, 0.26);
+  color: #dce6f7;
+  transition:
+    background-color 160ms ease,
+    border-color 160ms ease;
+}
+
+.act-btn-ghost:hover {
+  background: rgba(23, 38, 82, 0.85);
+  border-color: rgba(112, 169, 255, 0.5);
+}
+
+/* Status pills matching Figma blueprint */
+.act-pill {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  padding: 0.34rem 0.9rem;
+  border-radius: 9999px;
+  font-size: 0.65rem;
+  line-height: 1;
+  letter-spacing: 0.2em;
+  text-transform: uppercase;
+  font-weight: 600;
+  white-space: nowrap;
+}
+
+.act-pill-green {
+  background: rgba(16, 68, 56, 0.45);
+  border: 1px solid rgba(56, 214, 154, 0.55);
+  color: #48e5a8;
+}
+
+.act-pill-red {
+  background: rgba(78, 19, 38, 0.48);
+  border: 1px solid rgba(242, 72, 101, 0.62);
+  color: #ff6b86;
+}
+
+.act-pill-amber {
+  background: rgba(74, 51, 18, 0.45);
+  border: 1px solid rgba(220, 160, 72, 0.6);
+  color: #f3b963;
+}
+
+.act-pill-blue {
+  background: rgba(17, 45, 95, 0.52);
+  border: 1px solid rgba(77, 184, 255, 0.55);
+  color: #7ccbff;
+}
+
+.act-pill-neutral {
+  background: rgba(20, 30, 62, 0.55);
+  border: 1px solid rgba(141, 158, 192, 0.32);
+  color: #b5c3de;
+}
+
+/* Subtle red flash keyframe for "Now, Break It" & FAIL impact */
+@keyframes actPulseSoft {
+  0%,
+  100% {
+    opacity: 0.55;
+  }
+  50% {
+    opacity: 1;
+  }
+}
+
+.act-pulse-soft {
+  animation: actPulseSoft 2.2s ease-in-out infinite;
+}
+
+/* Respect reduced motion across the entire application */
+@media (prefers-reduced-motion: reduce) {
+  html {
+    scroll-behavior: auto;
+  }
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
 }
