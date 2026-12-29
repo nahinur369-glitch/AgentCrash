@@ -1,0 +1,58 @@
+services:
+  postgres:
+    image: postgres:16-alpine
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: postgres
+      POSTGRES_USER: postgres
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-postgres_local_password}
+    ports:
+      - "127.0.0.1:54322:5432"
+    volumes:
+      - act_pgdata:/var/lib/postgresql/data
+      - ./supabase/local-init-roles.sql:/docker-entrypoint-initdb.d/01-roles.sql:ro
+      - ./supabase/schema.sql:/docker-entrypoint-initdb.d/02-schema.sql:ro
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U postgres -d postgres"]
+      interval: 3s
+      timeout: 3s
+      retries: 15
+
+  backend:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    restart: unless-stopped
+    depends_on:
+      postgres:
+        condition: service_healthy
+    environment:
+      ACT_ENV: ${ACT_ENV:-development}
+      DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres_local_password}@postgres:5432/postgres
+      ACT_ENCRYPTION_KEY: ${ACT_ENCRYPTION_KEY:-}
+      ACT_HANDOFF_SIGNING_KEY: ${ACT_HANDOFF_SIGNING_KEY:-local-docker-handoff-signing-secret-v3}
+      SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+      OPENAI_API_KEY: ${OPENAI_API_KEY:-}
+      ANTHROPIC_API_KEY: ${ANTHROPIC_API_KEY:-}
+    ports:
+      - "127.0.0.1:8000:8000"
+
+  frontend:
+    build:
+      context: .
+      dockerfile: Dockerfile.frontend
+    restart: unless-stopped
+    depends_on:
+      - backend
+    environment:
+      FASTAPI_BACKEND_URL: http://backend:8000
+      NEXT_PUBLIC_WS_BACKEND_URL: ws://localhost:8000
+      SUPABASE_URL: ${SUPABASE_URL:-}
+      SUPABASE_SERVICE_ROLE_KEY: ${SUPABASE_SERVICE_ROLE_KEY:-}
+      GEMINI_API_KEY: ${GEMINI_API_KEY:-}
+    ports:
+      - "127.0.0.1:3000:3000"
+
+volumes:
+  act_pgdata:

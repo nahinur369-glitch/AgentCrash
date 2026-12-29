@@ -1,6 +1,6 @@
 import React from "react";
-import { AgentAssemblyScene } from "@/components/landing/AgentAssemblyScene";
+import { ReliabilityLabApp } from "@/components/platform/ReliabilityLabApp";
 
-export default function LandingPage() {
-  return <AgentAssemblyScene />;
+export default function HomePage() {
+  return <ReliabilityLabApp />;
 }
