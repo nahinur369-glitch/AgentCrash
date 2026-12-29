@@ -11,30 +11,47 @@ export function VerdictBadge({ verdict }: { verdict?: string | null }) {
       </span>
     );
   }
-  if (v === "FAIL" || v === "FAILED" || v === "CRITICAL") {
+  if (
+    v === "FAIL" ||
+    v === "FAILED" ||
+    v === "CRITICAL" ||
+    v === "AUTH_FAILED" ||
+    v === "INVALID_PROTOCOL" ||
+    v === "SCHEMA_MISMATCH" ||
+    v === "AUTH_NOT_ENFORCED" ||
+    v === "UNREACHABLE" ||
+    v === "ENDPOINT_ERROR"
+  ) {
     return (
       <span className="inline-flex items-center rounded-md border border-rose-500/45 bg-rose-500/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-rose-300 uppercase">
-        {v}
+        {v.replace(/_/g, " ")}
       </span>
     );
   }
-  if (v === "DEGRADED" || v === "WARNING" || v === "RETRY") {
+  if (
+    v === "DEMO_READY" ||
+    v === "DEGRADED" ||
+    v === "WARNING" ||
+    v === "RETRY" ||
+    v === "UNVERIFIED" ||
+    v === "MISSING_CREDENTIALS"
+  ) {
     return (
       <span className="inline-flex items-center rounded-md border border-amber-500/45 bg-amber-500/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-amber-300 uppercase">
-        {v}
+        {v === "DEMO_READY" ? "DEMO HARNESS" : v.replace(/_/g, " ")}
       </span>
     );
   }
   if (v === "INCONCLUSIVE" || v === "INSUFFICIENT_DATA") {
     return (
       <span className="inline-flex items-center rounded-md border border-violet-400/40 bg-violet-500/12 px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-violet-300 uppercase">
-        {v.replace("_", " ")}
+        {v.replace(/_/g, " ")}
       </span>
     );
   }
   return (
     <span className="inline-flex items-center rounded-md border border-sky-400/35 bg-sky-500/10 px-2.5 py-0.5 font-mono text-[11px] font-semibold tracking-wider text-sky-300 uppercase">
-      {v.replace("_", " ")}
+      {v.replace(/_/g, " ")}
     </span>
   );
 }

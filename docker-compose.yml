@@ -18,6 +18,17 @@ services:
       timeout: 3s
       retries: 15
 
+  external_financial_agent:
+    build:
+      context: ./backend
+      dockerfile: Dockerfile
+    command: ["python3", "-m", "uvicorn", "external_financial_agent.server:external_financial_app", "--host", "0.0.0.0", "--port", "8005"]
+    restart: unless-stopped
+    environment:
+      ACT_EXTERNAL_FIN_AGENT_SECRET: ${ACT_EXTERNAL_FIN_AGENT_SECRET:-act-fin-agent-live-key-2026}
+    ports:
+      - "127.0.0.1:8005:8005"
+
   backend:
     build:
       context: ./backend
@@ -26,9 +37,14 @@ services:
     depends_on:
       postgres:
         condition: service_healthy
+      external_financial_agent:
+        condition: service_started
     environment:
       ACT_ENV: ${ACT_ENV:-development}
       DATABASE_URL: postgresql://postgres:${POSTGRES_PASSWORD:-postgres_local_password}@postgres:5432/postgres
+      ACT_EXTERNAL_FIN_AGENT_URL: http://external_financial_agent:8005/v1/financial-agent
+      ACT_EXTERNAL_FIN_AGENT_SECRET: ${ACT_EXTERNAL_FIN_AGENT_SECRET:-act-fin-agent-live-key-2026}
+      ACT_ALLOWED_EXTERNAL_AGENT_ORIGINS: http://external_financial_agent:8005
       ACT_ENCRYPTION_KEY: ${ACT_ENCRYPTION_KEY:-}
       ACT_HANDOFF_SIGNING_KEY: ${ACT_HANDOFF_SIGNING_KEY:-local-docker-handoff-signing-secret-v3}
       SUPABASE_JWT_SECRET: ${SUPABASE_JWT_SECRET:-super-secret-jwt-token-with-at-least-32-characters-long}

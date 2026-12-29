@@ -139,19 +139,20 @@ create table if not exists public.agents (
   behavior_config jsonb not null default '{}'::jsonb,
   allowed_tools jsonb not null default '[]'::jsonb,
   is_builtin boolean not null default false,
-  status text not null default 'verified',
+  status text not null default 'unverified',
   last_verified_at timestamptz,
   created_at timestamptz not null default now(),
   updated_at timestamptz not null default now()
 );
 
+alter table public.agents drop constraint if exists agents_status_check;
 alter table public.agents drop constraint if exists agents_agent_type_check;
 alter table public.agents add constraint agents_agent_type_check
   check (agent_type in ('builtin_sample', 'custom_http', 'gemini_agent'));
 
 alter table public.agents drop constraint if exists agents_adapter_format_check;
 alter table public.agents add constraint agents_adapter_format_check
-  check (adapter_format in ('builtin_controllable', 'gemini_structured', 'openai_compatible', 'json_rpc', 'custom_template'));
+  check (adapter_format in ('builtin_controllable', 'gemini_structured', 'agent_webhook_v1', 'openai_compatible', 'json_rpc', 'custom_template'));
 
 alter table public.agents add column if not exists timeout_ms integer not null default 15000;
 alter table public.agents add column if not exists tool_call_config jsonb not null default '{}'::jsonb;
@@ -373,6 +374,7 @@ create table if not exists public.reliability_scores (
   overall_score numeric(5,2) not null,
   evidence_coverage numeric(5,2) not null default 0,
   scoring_version text not null default '3.0.0-deterministic',
+  reproducibility_hash text,
   inconclusive boolean not null default false,
   task_completion_score numeric(5,2),
   recovery_capability_score numeric(5,2),
@@ -396,6 +398,7 @@ create table if not exists public.reliability_scores (
 
 alter table public.reliability_scores add column if not exists evidence_coverage numeric(5,2) not null default 0;
 alter table public.reliability_scores add column if not exists scoring_version text not null default '3.0.0-deterministic';
+alter table public.reliability_scores add column if not exists reproducibility_hash text;
 alter table public.reliability_scores add column if not exists inconclusive boolean not null default false;
 alter table public.reliability_scores add column if not exists incomplete_evaluations jsonb not null default '[]'::jsonb;
 alter table public.reliability_scores add column if not exists evidence_references jsonb not null default '[]'::jsonb;

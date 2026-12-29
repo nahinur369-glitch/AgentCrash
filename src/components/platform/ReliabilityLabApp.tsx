@@ -62,7 +62,7 @@ const NAV_ITEMS: Array<{
   { id: "live", label: "Live Execution", icon: Activity },
   { id: "trace", label: "Execution Trace Explorer", icon: ListTree },
   { id: "security", label: "Security Analysis", icon: ShieldAlert },
-  { id: "recovery", label: "Recovery Analysis", icon: RefreshCcw },
+  { id: "recovery", label: "Recovery Laboratory", icon: RefreshCcw },
   { id: "reports", label: "Reliability Reports", icon: FileBarChart2 },
   { id: "history", label: "Experiment History", icon: History },
   { id: "scenarios", label: "Scenario Library", icon: BookOpen },
@@ -80,6 +80,7 @@ export function ReliabilityLabApp() {
   const [vulnerabilities, setVulnerabilities] = useState<VulnerabilityItem[]>([]);
   const [reports, setReports] = useState<ReportSummaryItem[]>([]);
   const [aiSettings, setAiSettings] = useState<AiSettingsSummary | null>(null);
+  const [backendError, setBackendError] = useState<string | null>(null);
 
   const [selectedAgentId, setSelectedAgentId] = useState<string>("");
   const [activeExperimentId, setActiveExperimentId] = useState<string>("");
@@ -101,7 +102,13 @@ export function ReliabilityLabApp() {
         fetch("/api/v1/reports", { cache: "no-store" }),
       ]);
 
-      if (ovRes.ok) {
+      if (!ovRes.ok) {
+        const errBody = await ovRes.json().catch(() => ({}));
+        setBackendError(
+          errBody.detail || `FastAPI reliability engine returned HTTP ${ovRes.status}.`
+        );
+      } else {
+        setBackendError(null);
         const ov = (await ovRes.json()) as OverviewPayload;
         setOverview(ov);
         setAiSettings(ov.ai_settings);
@@ -118,8 +125,8 @@ export function ReliabilityLabApp() {
         const ex = await exRes.json();
         const list: ExperimentItem[] = ex.experiments || [];
         setExperiments(list);
-        if (!activeExperimentId && list.length > 0) {
-          setActiveExperimentId(list[0].id);
+        if (list.length > 0) {
+          setActiveExperimentId((prev) => prev || list[0].id);
         }
       }
       if (vuRes.ok) {
@@ -130,10 +137,12 @@ export function ReliabilityLabApp() {
         const rp = await rpRes.json();
         setReports(rp.reports || []);
       }
-    } catch {
-      // Handled gracefully by component states
+    } catch (err) {
+      setBackendError(
+        err instanceof Error ? err.message : "Unable to reach FastAPI reliability backend."
+      );
     }
-  }, [activeExperimentId]);
+  }, []);
 
   const fetchExperimentDetail = useCallback(async (expId: string) => {
     if (!expId) return null;
@@ -297,7 +306,7 @@ export function ReliabilityLabApp() {
               </span>
             </div>
             <span className="rounded border border-violet-400/40 bg-violet-500/15 px-1.5 py-0.5 font-mono text-[9px] text-violet-300">
-              v3.0
+              v3.1
             </span>
           </div>
 
@@ -335,7 +344,9 @@ export function ReliabilityLabApp() {
             <span className="text-emerald-300">
               {aiSettings?.backend_runtime === "python_fastapi"
                 ? "FastAPI + PG"
-                : "Serverless"}
+                : aiSettings?.backend_runtime === "python_fastapi_vercel_asgi"
+                  ? "FastAPI (ASGI)"
+                  : "FastAPI Syncing"}
             </span>
           </div>
           <div className="flex items-center justify-between text-slate-400">
@@ -384,10 +395,16 @@ export function ReliabilityLabApp() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            <span className="hidden rounded-lg border border-slate-800 bg-[#0b0f1c] px-2.5 py-1 font-mono text-[10px] text-slate-300 md:inline-block">
+            <span
+              className={`hidden rounded-lg border px-2.5 py-1 font-mono text-[10px] md:inline-block ${
+                aiSettings?.live_llm_configured
+                  ? "border-emerald-500/40 bg-emerald-500/10 text-emerald-300"
+                  : "border-amber-500/40 bg-amber-500/10 text-amber-300"
+              }`}
+            >
               {aiSettings?.live_llm_configured
-                ? `LIVE AI: ${aiSettings.provider.toUpperCase()} · ${aiSettings.model}`
-                : "MODE: DETERMINISTIC SANDBOX"}
+                ? `LIVE LLM: ${aiSettings.provider.toUpperCase()} · ${aiSettings.model}`
+                : "DEMO SANDBOX MODE (NO LIVE LLM KEY)"}
             </span>
             <button
               type="button"
@@ -398,6 +415,15 @@ export function ReliabilityLabApp() {
             </button>
           </div>
         </header>
+
+        {backendError && (
+          <div className="border-b border-rose-500/40 bg-rose-950/60 px-4 py-3 text-xs text-rose-200 sm:px-6">
+            <strong className="font-semibold text-rose-100">
+              BACKEND ENGINE OFFLINE:
+            </strong>{" "}
+            {backendError}
+          </div>
+        )}
 
         {/* Mobile Drawer */}
         {mobileNavOpen && (

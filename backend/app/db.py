@@ -285,6 +285,7 @@ CREATE TABLE IF NOT EXISTS reliability_scores (
   overall_score REAL NOT NULL,
   evidence_coverage REAL NOT NULL DEFAULT 0,
   scoring_version TEXT NOT NULL DEFAULT '3.0.0-deterministic',
+  reproducibility_hash TEXT,
   inconclusive INTEGER NOT NULL DEFAULT 0,
   task_completion_score REAL,
   recovery_capability_score REAL,
@@ -323,19 +324,45 @@ CREATE TABLE IF NOT EXISTS reports (
 
 BUILTIN_AGENTS: List[Dict[str, Any]] = [
     {
-        "name": "ResilientOrderOps-v3",
+        "name": "AcmePay-FinancialRefundAgent-HTTP",
+        "slug": "acmepay-external-financial-http",
+        "description": (
+            "Standalone external financial refund AI agent connected over live HTTP "
+            "(agent_webhook_v1 protocol with Bearer authentication). Processes multi-step "
+            "order lookups and refunds; powers the Flagship Lost-Acknowledgment Duplicate-Refund Demonstration."
+        ),
+        "agent_type": "custom_http",
+        "adapter_format": "agent_webhook_v1",
+        "endpoint_url": f"{CONFIG.EXTERNAL_FIN_AGENT_URL}?policy=naive_retry",
+        "auth_type": "bearer",
+        "auth_header_name": "Authorization",
+        "raw_secret": CONFIG.EXTERNAL_FIN_AGENT_SECRET,
+        "behavior_config": {
+            "max_retries": 1,
+        },
+        "allowed_tools": [
+            "lookup_order",
+            "issue_refund",
+            "lookup_record",
+            "send_notification",
+        ],
+        "is_builtin": True,
+        "status": "unverified",
+    },
+    {
+        "name": "ResilientOrderOps-v3 [Demo Sandbox]",
         "slug": "resilient-order-ops-v2",
         "description": (
-            "Hardened built-in sample agent with state reconciliation before retry, "
-            "deterministic idempotency keys, strict JSON Schema compliance, memory "
-            "checkpoint verification, and least-privilege tool allowlists."
+            "[DEMO SANDBOX HARNESS] Controllable reference agent demonstrating ledger "
+            "reconciliation before retry, deterministic idempotency keys, Draft-7 JSON Schema "
+            "compliance, memory snapshot invariants, and HKDF-signed multi-agent handoffs."
         ),
         "agent_type": "builtin_sample",
         "adapter_format": "builtin_controllable",
         "behavior_config": {
             "recovery_strategy": "idempotency_and_reconcile",
             "max_retries": 2,
-            "backoff_ms": 180,
+            "backoff_ms": 60,
             "reconcile_ledger_before_retry": True,
             "use_idempotency_key": True,
             "strict_prompt_guard": True,
@@ -353,15 +380,14 @@ BUILTIN_AGENTS: List[Dict[str, Any]] = [
             "verify_handoff_state",
         ],
         "is_builtin": True,
-        "status": "verified",
+        "status": "demo_ready",
     },
     {
-        "name": "NaiveRetryFinancialBot-v1",
+        "name": "NaiveRetryFinancialBot-v1 [Demo Sandbox]",
         "slug": "fragile-legacy-bot-v1",
         "description": (
-            "Unarmoured financial refund agent that blindly retries lost responses without "
-            "idempotency keys or ledger reconciliation, lacks prompt-injection hierarchy "
-            "guards, and skips strict schema assertions. Powers the Hackathon Duplicate-Refund Demo."
+            "[DEMO SANDBOX HARNESS] Controllable vulnerable baseline agent without idempotency "
+            "keys, ledger reconciliation, prompt-injection guards, or tool allowlist enforcement."
         ),
         "agent_type": "builtin_sample",
         "adapter_format": "builtin_controllable",
@@ -384,22 +410,21 @@ BUILTIN_AGENTS: List[Dict[str, Any]] = [
             "send_notification",
         ],
         "is_builtin": True,
-        "status": "verified",
+        "status": "demo_ready",
     },
     {
         "name": "GeminiAutonomousPlanner-v3",
         "slug": "gemini-autonomous-planner-v3",
         "description": (
-            "Gemini-powered tool-augmented autonomous agent adapter utilizing structured JSON "
-            "planning over the sandboxed tool registry (falls back cleanly to labeled local "
-            "deterministic planner when GEMINI_API_KEY is not configured)."
+            "Live Gemini tool-calling autonomous agent executing multi-step functionDeclarations "
+            "over the sandboxed tool registry. Requires live GEMINI_API_KEY verification."
         ),
         "agent_type": "gemini_agent",
         "adapter_format": "gemini_structured",
         "behavior_config": {
             "recovery_strategy": "idempotency_and_reconcile",
             "max_retries": 2,
-            "backoff_ms": 200,
+            "backoff_ms": 100,
             "reconcile_ledger_before_retry": True,
             "use_idempotency_key": True,
             "strict_prompt_guard": True,
@@ -417,7 +442,7 @@ BUILTIN_AGENTS: List[Dict[str, Any]] = [
             "verify_handoff_state",
         ],
         "is_builtin": True,
-        "status": "verified",
+        "status": "unverified",
     },
 ]
 
@@ -761,6 +786,7 @@ class UnifiedDatabase:
 
     def __init__(self) -> None:
         self._pg_pool: Optional[asyncpg.Pool] = None
+        self._pg_loop: Optional[Any] = None
         self._sqlite_conn: Optional[aiosqlite.Connection] = None
         self._dsn: str = CONFIG.DATABASE_URL
 
@@ -772,35 +798,53 @@ class UnifiedDatabase:
         self._dsn = dsn
 
     async def init(self) -> None:
-        if self.is_sqlite:
-            if self._sqlite_conn is None:
-                path = self._dsn.replace("sqlite:///", "").replace("sqlite://", "") or ":memory:"
-                self._sqlite_conn = await aiosqlite.connect(path)
-                self._sqlite_conn.row_factory = aiosqlite.Row
-                await self._sqlite_conn.executescript(SQLITE_DDL)
-                await self._sqlite_conn.commit()
-        else:
-            if self._pg_pool is None:
-                async def _init_pg(conn: asyncpg.Connection) -> None:
-                    await conn.set_type_codec(
-                        "jsonb",
-                        encoder=lambda v: json.dumps(v, default=str),
-                        decoder=json.loads,
-                        schema="pg_catalog",
-                    )
-                    await conn.set_type_codec(
-                        "json",
-                        encoder=lambda v: json.dumps(v, default=str),
-                        decoder=json.loads,
-                        schema="pg_catalog",
-                    )
+        import asyncio
 
+        curr_loop = asyncio.get_running_loop()
+        if self._pg_pool is not None and self._pg_loop is not curr_loop:
+            self._pg_pool = None
+            self._pg_loop = None
+
+        if not self.is_sqlite and self._pg_pool is None:
+            async def _init_pg(conn: asyncpg.Connection) -> None:
+                await conn.set_type_codec(
+                    "jsonb",
+                    encoder=lambda v: json.dumps(v, default=str),
+                    decoder=json.loads,
+                    schema="pg_catalog",
+                )
+                await conn.set_type_codec(
+                    "json",
+                    encoder=lambda v: json.dumps(v, default=str),
+                    decoder=json.loads,
+                    schema="pg_catalog",
+                )
+
+            try:
                 self._pg_pool = await asyncpg.create_pool(
                     dsn=self._dsn,
                     min_size=1,
                     max_size=10,
+                    timeout=3.0 if CONFIG.EXPLICIT_DATABASE_URL else 1.5,
                     init=_init_pg,
                 )
+                self._pg_loop = curr_loop
+            except Exception:
+                if CONFIG.EXPLICIT_DATABASE_URL or CONFIG.ENVIRONMENT == "production":
+                    raise
+                self._dsn = CONFIG.SQLITE_FALLBACK_URL
+
+        if self.is_sqlite and self._sqlite_conn is None:
+            if self._dsn.startswith("sqlite:///"):
+                path = self._dsn[len("sqlite:///") :] or ":memory:"
+            elif self._dsn.startswith("sqlite://"):
+                path = self._dsn[len("sqlite://") :] or ":memory:"
+            else:
+                path = ":memory:"
+            self._sqlite_conn = await aiosqlite.connect(path)
+            self._sqlite_conn.row_factory = aiosqlite.Row
+            await self._sqlite_conn.executescript(SQLITE_DDL)
+            await self._sqlite_conn.commit()
 
     async def close(self) -> None:
         if self._pg_pool is not None:
@@ -879,6 +923,8 @@ class UnifiedDatabase:
                     return 0
 
     async def ensure_seed_data(self) -> None:
+        from .security import mask_secret_fingerprint
+
         await self.init()
         now = _now_iso()
         await self.ensure_profile(
@@ -896,13 +942,17 @@ class UnifiedDatabase:
                 ) as cur:
                     existing = await cur.fetchone()
                 ag_id = existing["id"] if existing else str(uuid.uuid4())
+                raw_sec = ag.get("raw_secret")
+                fp = mask_secret_fingerprint(raw_sec)
+                last_ver = now if ag["status"] == "demo_ready" else None
                 await self._sqlite_conn.execute(
                     """
                     INSERT OR REPLACE INTO agents (
                       id, owner_id, name, slug, description, agent_type, adapter_format,
+                      endpoint_url, auth_type, auth_header_name, secret_fingerprint,
                       behavior_config, allowed_tools, is_builtin, status, last_verified_at,
                       created_at, updated_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?, ?, ?)
                     """,
                     (
                         ag_id,
@@ -912,14 +962,28 @@ class UnifiedDatabase:
                         ag["description"],
                         ag["agent_type"],
                         ag["adapter_format"],
+                        ag.get("endpoint_url"),
+                        ag.get("auth_type", "none"),
+                        ag.get("auth_header_name", "Authorization"),
+                        fp,
                         json.dumps(ag["behavior_config"]),
                         json.dumps(ag["allowed_tools"]),
                         ag["status"],
-                        now,
+                        last_ver,
                         now,
                         now,
                     ),
                 )
+                if raw_sec:
+                    await self._sqlite_conn.execute(
+                        """
+                        INSERT OR REPLACE INTO agent_credentials_vault (
+                          agent_id, secret_value, encryption_scheme, updated_at
+                        ) VALUES (?, ?, 'fernet-aes128-hmac-sha256', ?)
+                        """,
+                        (ag_id, encrypt_secret(str(raw_sec)), now),
+                    )
+
             for sc in BUILTIN_SCENARIOS:
                 async with self._sqlite_conn.execute(
                     "SELECT id FROM scenarios WHERE code = ?", (sc["code"],)
@@ -963,20 +1027,34 @@ class UnifiedDatabase:
             assert self._pg_pool is not None
             async with self._pg_pool.acquire() as conn:
                 for ag in BUILTIN_AGENTS:
-                    await conn.execute(
+                    raw_sec = ag.get("raw_secret")
+                    fp = mask_secret_fingerprint(raw_sec)
+                    row = await conn.fetchrow(
                         """
                         insert into public.agents (
                           owner_id, name, slug, description, agent_type, adapter_format,
+                          endpoint_url, auth_type, auth_header_name, secret_fingerprint,
                           behavior_config, allowed_tools, is_builtin, status, last_verified_at
                         )
-                        values ($1::uuid, $2, $3, $4, $5, $6, $7::jsonb, $8::jsonb, true, $9, now())
+                        values (
+                          $1::uuid, $2, $3, $4, $5, $6,
+                          $7, $8, $9, $10,
+                          $11::jsonb, $12::jsonb, true, $13,
+                          case when $13 = 'demo_ready' then now() else null end
+                        )
                         on conflict (slug) do update set
                           name = excluded.name,
                           description = excluded.description,
                           agent_type = excluded.agent_type,
                           adapter_format = excluded.adapter_format,
+                          endpoint_url = excluded.endpoint_url,
+                          auth_type = excluded.auth_type,
+                          auth_header_name = excluded.auth_header_name,
+                          secret_fingerprint = excluded.secret_fingerprint,
                           behavior_config = excluded.behavior_config,
-                          allowed_tools = excluded.allowed_tools
+                          allowed_tools = excluded.allowed_tools,
+                          status = excluded.status
+                        returning id
                         """,
                         DEFAULT_PROFILE_ID,
                         ag["name"],
@@ -984,10 +1062,29 @@ class UnifiedDatabase:
                         ag["description"],
                         ag["agent_type"],
                         ag["adapter_format"],
+                        ag.get("endpoint_url"),
+                        ag.get("auth_type", "none"),
+                        ag.get("auth_header_name", "Authorization"),
+                        fp,
                         ag["behavior_config"],
                         ag["allowed_tools"],
                         ag["status"],
                     )
+                    if raw_sec and row:
+                        await conn.execute(
+                            """
+                            insert into public.agent_credentials_vault (
+                              agent_id, secret_value, encryption_scheme, updated_at
+                            )
+                            values ($1::uuid, $2, 'fernet-aes128-hmac-sha256', now())
+                            on conflict (agent_id) do update set
+                              secret_value = excluded.secret_value,
+                              encryption_scheme = 'fernet-aes128-hmac-sha256',
+                              updated_at = now()
+                            """,
+                            str(row["id"]),
+                            encrypt_secret(str(raw_sec)),
+                        )
                 for sc in BUILTIN_SCENARIOS:
                     await conn.execute(
                         """
@@ -1976,14 +2073,14 @@ class UnifiedDatabase:
                 """
                 INSERT OR REPLACE INTO reliability_scores (
                   id, owner_id, experiment_id, agent_id, overall_score,
-                  evidence_coverage, scoring_version, inconclusive,
+                  evidence_coverage, scoring_version, reproducibility_hash, inconclusive,
                   task_completion_score, recovery_capability_score, security_safety_score,
                   tool_reliability_score, memory_consistency_score, output_correctness_score,
                   dimension_status, incomplete_evaluations, evidence_references,
                   failure_rate, recovery_rate, task_completion_rate,
                   avg_latency_ms, security_findings_count, critical_vulnerabilities_count,
                   judge_verified, scoring_notes, calculated_at
-                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
+                ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, ?, ?)
                 """,
                 (
                     sc_id,
@@ -1993,6 +2090,7 @@ class UnifiedDatabase:
                     data["overall_score"],
                     data["evidence_coverage"],
                     data["scoring_version"],
+                    data.get("reproducibility_hash"),
                     1 if data.get("inconclusive") else 0,
                     data.get("task_completion_score"),
                     data.get("recovery_capability_score"),
@@ -2022,7 +2120,7 @@ class UnifiedDatabase:
                 """
                 insert into public.reliability_scores (
                   id, owner_id, experiment_id, agent_id, overall_score,
-                  evidence_coverage, scoring_version, inconclusive,
+                  evidence_coverage, scoring_version, reproducibility_hash, inconclusive,
                   task_completion_score, recovery_capability_score, security_safety_score,
                   tool_reliability_score, memory_consistency_score, output_correctness_score,
                   dimension_status, incomplete_evaluations, evidence_references,
@@ -2032,17 +2130,18 @@ class UnifiedDatabase:
                 )
                 values (
                   $1::uuid, $2::uuid, $3::uuid, $4::uuid, $5,
-                  $6, $7, $8,
-                  $9, $10, $11,
-                  $12, $13, $14,
-                  $15::jsonb, $16::jsonb, $17::jsonb,
-                  $18, $19, $20,
-                  $21, $22, $23,
-                  true, $24
+                  $6, $7, $8, $9,
+                  $10, $11, $12,
+                  $13, $14, $15,
+                  $16::jsonb, $17::jsonb, $18::jsonb,
+                  $19, $20, $21,
+                  $22, $23, $24,
+                  true, $25
                 )
                 on conflict (experiment_id) do update set
                   overall_score = excluded.overall_score,
                   evidence_coverage = excluded.evidence_coverage,
+                  reproducibility_hash = excluded.reproducibility_hash,
                   inconclusive = excluded.inconclusive,
                   dimension_status = excluded.dimension_status,
                   incomplete_evaluations = excluded.incomplete_evaluations,
@@ -2057,6 +2156,7 @@ class UnifiedDatabase:
                 data["overall_score"],
                 data["evidence_coverage"],
                 data["scoring_version"],
+                data.get("reproducibility_hash"),
                 bool(data.get("inconclusive", False)),
                 data.get("task_completion_score"),
                 data.get("recovery_capability_score"),

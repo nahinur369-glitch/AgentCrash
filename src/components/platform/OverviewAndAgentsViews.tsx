@@ -77,13 +77,14 @@ export function OverviewSection({
             <p className="text-xs leading-relaxed text-slate-300 sm:text-sm">
               Execute the live{" "}
               <strong className="font-semibold text-white">
-                Hackathon Flagship Demonstration
+                External HTTP Financial Agent Flagship Demonstration
               </strong>
-              : a financial agent issues a{" "}
-              <code className="font-mono text-sky-300">$148.00</code> refund that commits in the
-              ledger before its response is lost; the agent blindly retries and creates a duplicate{" "}
-              <code className="font-mono text-rose-300">$296.00</code> disbursement. AgentCrashTest
-              exposes the integrity breach and benchmarks 5 recovery strategies live.
+              : connects over Bearer-authenticated HTTP to{" "}
+              <code className="font-mono text-emerald-300">AcmePay-FinancialRefundAgent-HTTP</code>,
+              commits a <code className="font-mono text-sky-300">$148.00</code> refund in the ledger,
+              deliberately loses the HTTP response (504), observes the external agent retry over HTTP
+              creating a <code className="font-mono text-rose-300">$296.00</code> duplicate refund,
+              and runs 5 counterfactual recovery strategies against identical initial states.
             </p>
           </div>
 
@@ -97,20 +98,20 @@ export function OverviewSection({
             >
               <Zap className="h-3.5 w-3.5" />
               {launchingDemo === "hackathon_duplicate_refund"
-                ? "Executing Flagship..."
-                : "Run Flagship Duplicate-Refund Demo"}
+                ? "Executing Live HTTP Flagship..."
+                : "Run Live HTTP Duplicate-Refund Flagship"}
             </button>
             <button
               type="button"
               id="btn-demo-verified-recovery"
               disabled={Boolean(launchingDemo)}
               onClick={() => onLaunchDemo("recoverable_timeout")}
-              className="inline-flex items-center justify-center gap-2 rounded-xl border border-blue-400/45 bg-blue-600/90 px-4 py-2.5 text-xs font-semibold text-white transition hover:bg-blue-500 disabled:opacity-50"
+              className="inline-flex items-center justify-center gap-2 rounded-xl border border-amber-400/45 bg-slate-900 px-4 py-2.5 text-xs font-semibold text-amber-200 transition hover:bg-slate-800 disabled:opacity-50"
             >
               <Play className="h-3.5 w-3.5" />
               {launchingDemo === "recoverable_timeout"
-                ? "Running Recovery..."
-                : "Run Reconciled Recovery Demo"}
+                ? "Running Demo Sandbox..."
+                : "Run [Demo Sandbox] Reconciled Recovery"}
             </button>
           </div>
         </div>
@@ -404,8 +405,13 @@ export function AgentRegistrySection({
     "custom_http" | "gemini_agent" | "builtin_sample"
   >("custom_http");
   const [adapterFormat, setAdapterFormat] = useState<
-    "openai_compatible" | "json_rpc" | "custom_template" | "gemini_structured" | "builtin_controllable"
-  >("openai_compatible");
+    | "agent_webhook_v1"
+    | "openai_compatible"
+    | "json_rpc"
+    | "custom_template"
+    | "gemini_structured"
+    | "builtin_controllable"
+  >("agent_webhook_v1");
   const [endpointUrl, setEndpointUrl] = useState("");
   const [authType, setAuthType] = useState<"none" | "bearer" | "api_key_header">(
     "bearer"
@@ -613,6 +619,7 @@ export function AgentRegistrySection({
                 onChange={(e) =>
                   setAdapterFormat(
                     e.target.value as
+                      | "agent_webhook_v1"
                       | "openai_compatible"
                       | "json_rpc"
                       | "custom_template"
@@ -620,8 +627,9 @@ export function AgentRegistrySection({
                 }
                 className="mt-1 w-full rounded-lg border border-slate-700 bg-[#070a13] px-3 py-2 text-xs text-white disabled:opacity-50"
               >
-                <option value="openai_compatible">OpenAI-Compatible JSON</option>
-                <option value="json_rpc">JSON-RPC 2.0</option>
+                <option value="agent_webhook_v1">Agent Webhook v1 (Multi-Turn Tool Loop)</option>
+                <option value="openai_compatible">OpenAI-Compatible Chat + Tools JSON</option>
+                <option value="json_rpc">JSON-RPC 2.0 Agent Protocol</option>
                 <option value="custom_template">Custom Field Mapping</option>
               </select>
             </div>

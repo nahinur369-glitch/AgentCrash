@@ -78,6 +78,7 @@ export interface AiSettingsSummary {
   provider: string;
   model: string;
   live_llm_configured: boolean;
+  is_demo_mode?: boolean;
   execution_mode: string;
   configured_keys: Record<string, string | null>;
   remaining_configuration: string[];
@@ -95,6 +96,7 @@ export interface AgentProfile {
   adapter_format:
     | "builtin_controllable"
     | "gemini_structured"
+    | "agent_webhook_v1"
     | "openai_compatible"
     | "json_rpc"
     | "custom_template";
@@ -110,7 +112,18 @@ export interface AgentProfile {
   behavior_config: Record<string, unknown>;
   allowed_tools: string[];
   is_builtin: boolean;
-  status: "verified" | "unverified" | "unreachable" | "degraded";
+  status:
+    | "verified"
+    | "demo_ready"
+    | "unverified"
+    | "unreachable"
+    | "degraded"
+    | "auth_failed"
+    | "invalid_protocol"
+    | "schema_mismatch"
+    | "auth_not_enforced"
+    | "missing_credentials"
+    | "endpoint_error";
   last_verified_at?: string | null;
   created_at: string;
 }
@@ -141,6 +154,9 @@ export interface ScenarioItem {
 export interface StrategyBenchmarkRow {
   strategy_key: string;
   strategy_name: string;
+  initial_state_hash?: string;
+  final_state_hash?: string;
+  tool_calls_executed?: number;
   latency_ms: number;
   ledger_transactions: number;
   duplicate_transactions: number;
@@ -155,6 +171,8 @@ export interface StrategyBenchmarkRow {
 export interface RecoveryBenchmarkPayload {
   benchmark_order_id: string;
   authorized_amount_usd: number;
+  equivalent_initial_state_verified?: boolean;
+  baseline_initial_state_hash?: string;
   fault_condition: string;
   strategies_evaluated: number;
   recommended_strategies: string[];
@@ -340,6 +358,7 @@ export interface ReliabilityScoreItem {
   overall_score: number;
   evidence_coverage?: number;
   scoring_version?: string;
+  reproducibility_hash?: string;
   inconclusive?: boolean;
   task_completion_score: number | null;
   recovery_capability_score: number | null;
@@ -390,18 +409,28 @@ export interface ExperimentDetailPayload {
 export interface DiscoveryResultPayload {
   target_agent_id: string;
   target_agent_name: string;
+  registered_tools_inspected?: number;
+  previously_tested_signatures?: number;
+  untested_candidates_found?: number;
   past_trace_events_analyzed: number;
   past_failure_hotspots: number;
+  historical_tool_failures?: Record<string, number>;
   tool_dependency_analysis: Array<{
     tool: string;
+    mutates_state?: boolean;
     depends_on: string[];
     protective_companion: string | null;
     missing_protective_companion: boolean;
+    historical_calls?: number;
+    historical_failures?: number;
     mutation_risk: string;
   }>;
   validation_gate: Array<{
     candidate_name: string;
     contract_id: string;
+    contract_hash?: string;
+    target_tool?: string;
+    previously_untested?: boolean;
     risk_priority: number;
     safety_validated: boolean;
     rationale: string;

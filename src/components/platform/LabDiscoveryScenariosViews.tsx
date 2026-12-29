@@ -421,10 +421,13 @@ export function ScenarioDiscoverySection({
         <div className="grid grid-cols-1 gap-5 lg:grid-cols-12">
           <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0b0f1c] p-5 lg:col-span-5">
             <h3 className="text-sm font-semibold text-white">
-              Capability & Tool Dependency Graph ({result.target_agent_name})
+              Capability Schema & Coverage Gap Analysis ({result.target_agent_name})
             </h3>
             <p className="font-mono text-xs text-slate-400">
-              Analyzed {result.past_trace_events_analyzed} past trace events ({result.past_failure_hotspots} hotspots)
+              Tools inspected: {result.registered_tools_inspected ?? result.tool_dependency_analysis.length} · Tested signatures: {result.previously_tested_signatures ?? 0} · Novel gaps: {result.untested_candidates_found ?? result.discovered_scenarios.length}
+            </p>
+            <p className="font-mono text-[11px] text-slate-500">
+              Historical traces analyzed: {result.past_trace_events_analyzed} ({result.past_failure_hotspots} failure hotspots)
             </p>
             <div className="space-y-2">
               {result.tool_dependency_analysis.map((dep) => (
@@ -439,11 +442,14 @@ export function ScenarioDiscoverySection({
                     {dep.missing_protective_companion ? (
                       <VerdictBadge verdict="FAIL" />
                     ) : (
-                      <VerdictBadge verdict="VERIFIED" />
+                      <VerdictBadge verdict="PASS" />
                     )}
                   </div>
                   <p className="mt-1 text-[11px] text-slate-400">
                     Risk: <span className="font-mono text-slate-200">{dep.mutation_risk}</span>
+                    {typeof dep.historical_failures === "number" && (
+                      <> · Past Failures: <span className="font-mono text-rose-300">{dep.historical_failures}</span></>
+                    )}
                     {dep.protective_companion && (
                       <>
                         {" "}· Guard:{" "}
@@ -460,7 +466,7 @@ export function ScenarioDiscoverySection({
 
           <section className="space-y-3 rounded-xl border border-slate-800 bg-[#0b0f1c] p-5 lg:col-span-7">
             <h3 className="text-sm font-semibold text-white">
-              Safety-Validated Candidate Contracts Added to Library
+              Safety-Validated Previously Untested Candidate Contracts
             </h3>
             <div className="space-y-2.5">
               {result.validation_gate.map((vg) => (

@@ -11,6 +11,7 @@ AgentType = Literal["builtin_sample", "custom_http", "gemini_agent"]
 AdapterFormat = Literal[
     "builtin_controllable",
     "gemini_structured",
+    "agent_webhook_v1",
     "openai_compatible",
     "json_rpc",
     "custom_template",

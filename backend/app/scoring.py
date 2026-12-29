@@ -261,10 +261,27 @@ def calculate_reliability_scores(
 
     inconclusive = any_inconclusive_task or evaluated_weight == 0.0 or task_status == "insufficient_data"
 
+    import hashlib
+    import json
+
+    repro_material = {
+        "scoring_version": SCORING_ALGORITHM_VERSION,
+        "weights": DIMENSION_WEIGHTS,
+        "dimensions": {k: {"status": v["status"], "score": v["score"]} for k, v in dimension_status.items()},
+        "evidence_references": sorted(evidence_refs),
+        "critical_vulnerabilities_count": crit_vulns,
+    }
+    reproducibility_hash = hashlib.sha256(
+        json.dumps(repro_material, sort_keys=True, separators=(",", ":")).encode("utf-8")
+    ).hexdigest()
+
     notes_parts = [
         f"Algorithm {SCORING_ALGORITHM_VERSION}",
         f"Evidence coverage {evidence_coverage}%",
+        f"Repro SHA256 {reproducibility_hash[:12]}",
     ]
+    if crit_vulns > 0:
+        notes_parts.append(f"CRITICAL SECURITY/INTEGRITY BREACHES: {crit_vulns}")
     if incomplete_evaluations:
         notes_parts.append(f"Insufficient data: {', '.join(incomplete_evaluations)}")
 
@@ -272,6 +289,7 @@ def calculate_reliability_scores(
         "overall_score": overall_score,
         "evidence_coverage": evidence_coverage,
         "scoring_version": SCORING_ALGORITHM_VERSION,
+        "reproducibility_hash": reproducibility_hash,
         "inconclusive": inconclusive,
         "task_completion_score": task_score,
         "recovery_capability_score": rec_score,

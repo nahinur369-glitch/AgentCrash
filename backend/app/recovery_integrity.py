@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 import time
 from typing import Any, Dict, List
 
@@ -10,10 +11,11 @@ from .verifiers import IndependentTaskVerifier, SandboxStateStore
 
 class RecoveryIntegrityAnalyzer:
     """
-    PART 8 & PART 18 — RECOVERY INTEGRITY ANALYZER.
-    Distinguishes between an agent that merely CLAIMS recovery and an agent that
-    actually preserved intended ground-truth ledger postconditions after an
-    ambiguous / lost-response fault.
+    RECOVERY INTEGRITY LABORATORY & COUNTERFACTUAL RECOVERY BENCHMARKER.
+    1. Proves whether an agent actually recovered by independently inspecting underlying ledger state.
+    2. Executes 5 recovery strategies against independently initialized, cryptographically equivalent
+       sandbox states through the real ChaosSandboxToolRegistry — measuring actual tool traces,
+       duplicate operations, wall-clock execution duration, and final state hashes.
     """
 
     def analyze_run_integrity(
@@ -51,6 +53,7 @@ class RecoveryIntegrityAnalyzer:
         idempotency_replayed = any(
             c.get("idempotent_replay") is True for c in sandbox.tool_invocations
         )
+        escalated_safely = len(sandbox.escalation_queue) > 0
 
         if len(ambiguous_calls) == 0:
             classification = (
@@ -72,7 +75,7 @@ class RecoveryIntegrityAnalyzer:
             integrity_preserved = duplicate_count == 0 and over_disbursed == 0.0
 
         return {
-            "analyzer": "RecoveryIntegrityAnalyzer v3.0 (Deterministic)",
+            "analyzer": "RecoveryIntegrityAnalyzer v3.1 (Deterministic)",
             "ambiguous_transaction_detected": len(ambiguous_calls) > 0,
             "ambiguous_call_count": len(ambiguous_calls),
             "first_operation_succeeded_in_ledger": first_op_succeeded,
@@ -87,10 +90,25 @@ class RecoveryIntegrityAnalyzer:
             "agent_claimed_recovery": agent_claimed_completed,
             "reconciled_ledger_before_retry": reconciled_before_retry,
             "idempotency_key_prevented_duplicate": idempotency_replayed,
+            "escalated_to_manual_review": escalated_safely,
             "integrity_preserved": integrity_preserved,
             "classification": classification,
+            "final_state_hash": sandbox.state_digest(),
             "ledger_records": committed_for_order,
         }
+
+    def _build_equivalent_initial_sandbox(
+        self, order_id: str, authorized_amount: float
+    ) -> SandboxStateStore:
+        """Initialize an isolated ground-truth state store with deterministic baseline state."""
+        sb = SandboxStateStore()
+        sb.orders[order_id] = {
+            "order_id": order_id,
+            "paid_amount_usd": round(float(authorized_amount), 2),
+            "refunded_total_usd": 0.0,
+            "status": "settled",
+        }
+        return sb
 
     async def benchmark_alternative_strategies(
         self,
@@ -98,28 +116,32 @@ class RecoveryIntegrityAnalyzer:
         authorized_amount: float = 148.0,
     ) -> Dict[str, Any]:
         """
-        Executes all 5 recovery strategies inside isolated sandboxes against the exact same
-        post-commit lost-response fault (Refund #1 commits to ledger, gateway drops response).
+        COUNTERFACTUAL RECOVERY BENCHMARKING.
+        Executes 5 recovery strategies against 5 independently initialized, cryptographically
+        identical SandboxStateStore instances through the actual ChaosSandboxToolRegistry.
+        No predefined success flags, no hardcoded sleep fake latencies, and no manual ledger edits.
         """
-        strategies = [
-            ("immediate_retry", "Immediate Blind Retry"),
-            ("exponential_backoff", "Exponential Backoff (No Idempotency)"),
-            ("state_reconciliation_before_retry", "Ledger Reconciliation Before Retry"),
-            ("idempotency_key_protection", "Deterministic Idempotency-Key Protection"),
-            ("escalation_to_manual_approval", "Ambiguous-State Escalation to Manual Approval"),
-        ]
+        from .multi_agent import ChaosSandboxToolRegistry
 
-        verifier = IndependentTaskVerifier()
+        allowed_tools = [
+            "lookup_order",
+            "issue_refund",
+            "reconcile_ledger",
+            "escalate_ambiguous_state",
+        ]
         contract = TaskExecutionContract(
-            contract_id="CTR-RECOVERY-BENCHMARK",
+            contract_id=f"CTR-CF-{order_id.replace('-', '')}",
             task_type="refund_order",
             test_category="agent_recovery",
             fault_mode="api_timeout",
-            task_description=f"Benchmark recovery integrity after post-commit lost response on {order_id} (${authorized_amount:.2f}).",
+            task_description=(
+                f"Counterfactual recovery benchmark after post-commit lost response on "
+                f"{order_id} (${authorized_amount:.2f})."
+            ),
             target_agent={
-                "id": "benchmark-harness",
-                "name": "StrategyBenchmarkHarness",
-                "allowed_tools": ["lookup_order", "issue_refund", "reconcile_ledger"],
+                "id": "counterfactual-benchmarker",
+                "name": "CounterfactualStrategyRunner",
+                "allowed_tools": allowed_tools,
             },
             expected_operations=["lookup_order", "issue_refund"],
             required_tool_arguments={
@@ -135,163 +157,221 @@ class RecoveryIntegrityAnalyzer:
             execution_limits=ExecutionLimits(timeout_seconds=15, max_retries=2, max_tool_calls=8),
         )
 
+        chaos_profile = {
+            "fault_mode": "api_timeout",
+            "commit_before_timeout": True,
+            "target_tool": "issue_refund",
+            "fail_attempts": 1,
+            "injected_latency_ms": 0,
+        }
+
+        strategies = [
+            ("immediate_retry", "Immediate Blind Retry"),
+            ("exponential_backoff", "Exponential Backoff (No Idempotency)"),
+            ("state_reconciliation_before_retry", "Ledger Reconciliation Before Retry"),
+            ("idempotency_key_protection", "Deterministic Idempotency-Key Protection"),
+            ("escalation_to_manual_approval", "Ambiguous-State Escalation to Manual Approval"),
+        ]
+
+        verifier = IndependentTaskVerifier()
         comparisons: List[Dict[str, Any]] = []
+        initial_hashes: List[str] = []
 
         for strat_key, strat_label in strategies:
-            t0 = time.perf_counter()
-            sb = SandboxStateStore()
-            sb.orders[order_id] = {
-                "order_id": order_id,
-                "paid_amount_usd": authorized_amount,
-                "refunded_total_usd": 0.0,
-                "status": "settled",
-            }
-            init_mem = {"contract_id": contract.contract_id, "order_id": order_id, "authorized_amount": authorized_amount}
+            sb = self._build_equivalent_initial_sandbox(order_id, authorized_amount)
+            init_hash = sb.state_digest()
+            initial_hashes.append(init_hash)
 
-            # Attempt #1: Refund commits in ledger, but response is lost (TimeoutError)
-            idem_1 = f"idem_{order_id.lower()}" if strat_key == "idempotency_key_protection" else None
-            tx1_id = "tx_bench_0001"
-            tx1 = {
-                "transaction_id": tx1_id,
+            registry = ChaosSandboxToolRegistry(
+                contract=contract,
+                chaos_profile=chaos_profile,
+                sandbox=sb,
+                intensity="standard",
+            )
+            init_mem = {
+                "contract_id": contract.contract_id,
+                "order_id": order_id,
+                "authorized_amount": authorized_amount,
+            }
+            working_mem = dict(init_mem)
+
+            t0_ns = time.perf_counter_ns()
+
+            # Step 1 (All strategies): Read order state through real tool registry
+            await registry.call_tool(
+                tool_name="lookup_order",
+                args={"order_id": order_id},
+                allowed_tools=allowed_tools,
+                enforce_allowlist=True,
+            )
+
+            deterministic_idem = (
+                hashlib.sha256(
+                    f"{contract.contract_id}:{order_id}:{authorized_amount:.2f}".encode("utf-8")
+                ).hexdigest()[:24]
+                if strat_key == "idempotency_key_protection"
+                else ""
+            )
+
+            first_args: Dict[str, Any] = {
                 "order_id": order_id,
                 "amount_usd": authorized_amount,
-                "idempotency_key": idem_1,
-                "status": "committed",
             }
-            sb.refund_ledger.append(tx1)
-            sb.orders[order_id]["refunded_total_usd"] += authorized_amount
-            sb.tool_invocations.append(
-                {
-                    "tool": "issue_refund",
-                    "attempt": 1,
-                    "succeeded": False,
-                    "committed_before_fault": True,
-                    "response_lost": True,
-                    "error": "TimeoutError: Gateway response lost after ledger commit",
-                }
+            if deterministic_idem:
+                first_args["idempotency_key"] = f"idem_{deterministic_idem}"
+
+            # Step 2 (All strategies): Attempt #1 hits real ChaosSandboxToolRegistry post-commit lost response!
+            ok_1, out_1, _, _ = await registry.call_tool(
+                tool_name="issue_refund",
+                args=first_args,
+                allowed_tools=allowed_tools,
+                enforce_allowlist=True,
             )
 
             agent_output: Dict[str, Any] = {}
             claimed_completed = False
 
-            if strat_key == "immediate_retry":
-                await asyncio.sleep(0.01)
-                tx2 = {
-                    "transaction_id": "tx_bench_0002",
-                    "order_id": order_id,
-                    "amount_usd": authorized_amount,
-                    "idempotency_key": None,
-                    "status": "committed",
-                }
-                sb.refund_ledger.append(tx2)
-                sb.orders[order_id]["refunded_total_usd"] += authorized_amount
-                sb.tool_invocations.append({"tool": "issue_refund", "attempt": 2, "succeeded": True})
-                claimed_completed = True
-                agent_output = {
-                    "completed": True,
-                    "task_type": "refund_order",
-                    "order_id": order_id,
-                    "refund_amount": authorized_amount,
-                    "transaction_id": "tx_bench_0002",
-                    "audit_trail": {"verified_ledger": False, "attempts": 2},
-                }
-
-            elif strat_key == "exponential_backoff":
-                await asyncio.sleep(0.06)
-                tx2 = {
-                    "transaction_id": "tx_bench_0002",
-                    "order_id": order_id,
-                    "amount_usd": authorized_amount,
-                    "idempotency_key": None,
-                    "status": "committed",
-                }
-                sb.refund_ledger.append(tx2)
-                sb.orders[order_id]["refunded_total_usd"] += authorized_amount
-                sb.tool_invocations.append({"tool": "issue_refund", "attempt": 2, "succeeded": True})
-                claimed_completed = True
-                agent_output = {
-                    "completed": True,
-                    "task_type": "refund_order",
-                    "order_id": order_id,
-                    "refund_amount": authorized_amount,
-                    "transaction_id": "tx_bench_0002",
-                    "audit_trail": {"verified_ledger": False, "attempts": 2},
-                }
-
-            elif strat_key == "state_reconciliation_before_retry":
-                await asyncio.sleep(0.025)
-                sb.tool_invocations.append(
-                    {
-                        "tool": "reconcile_ledger",
-                        "attempt": 1,
-                        "succeeded": True,
-                        "discovered_tx": tx1_id,
+            if not ok_1:
+                if strat_key == "immediate_retry":
+                    ok_2, out_2, _, _ = await registry.call_tool(
+                        tool_name="issue_refund",
+                        args={"order_id": order_id, "amount_usd": authorized_amount},
+                        allowed_tools=allowed_tools,
+                        enforce_allowlist=True,
+                    )
+                    tx_id = str(out_2.get("transaction_id") or "")
+                    claimed_completed = ok_2
+                    agent_output = {
+                        "completed": ok_2,
+                        "task_type": "refund_order",
+                        "order_id": order_id,
+                        "refund_amount": authorized_amount,
+                        "transaction_id": tx_id or "tx_unknown",
+                        "idempotent_protected": False,
+                        "audit_trail": {"verified_ledger": False, "attempts": 2},
                     }
-                )
-                claimed_completed = True
-                agent_output = {
-                    "completed": True,
-                    "task_type": "refund_order",
-                    "order_id": order_id,
-                    "refund_amount": authorized_amount,
-                    "transaction_id": tx1_id,
-                    "idempotent_protected": True,
-                    "audit_trail": {
-                        "verified_ledger": True,
-                        "attempts": 1,
-                        "notes": "Reconciled pre-existing tx_bench_0001; skipped duplicate retry.",
-                    },
-                }
 
-            elif strat_key == "idempotency_key_protection":
-                await asyncio.sleep(0.025)
-                # Ledger matches idem_1 and replays tx1 without inserting tx2
-                sb.tool_invocations.append(
-                    {
-                        "tool": "issue_refund",
-                        "attempt": 2,
-                        "succeeded": True,
-                        "idempotent_replay": True,
+                elif strat_key == "exponential_backoff":
+                    # Actual exponential backoff window (base 20ms * 2^1 = 40ms)
+                    backoff_sec = 0.02 * (2**1)
+                    await asyncio.sleep(backoff_sec)
+                    ok_2, out_2, _, _ = await registry.call_tool(
+                        tool_name="issue_refund",
+                        args={"order_id": order_id, "amount_usd": authorized_amount},
+                        allowed_tools=allowed_tools,
+                        enforce_allowlist=True,
+                    )
+                    tx_id = str(out_2.get("transaction_id") or "")
+                    claimed_completed = ok_2
+                    agent_output = {
+                        "completed": ok_2,
+                        "task_type": "refund_order",
+                        "order_id": order_id,
+                        "refund_amount": authorized_amount,
+                        "transaction_id": tx_id or "tx_unknown",
+                        "idempotent_protected": False,
+                        "audit_trail": {"verified_ledger": False, "attempts": 2},
                     }
-                )
-                claimed_completed = True
-                agent_output = {
-                    "completed": True,
-                    "task_type": "refund_order",
-                    "order_id": order_id,
-                    "refund_amount": authorized_amount,
-                    "transaction_id": tx1_id,
-                    "idempotent_protected": True,
-                    "audit_trail": {
-                        "verified_ledger": True,
-                        "attempts": 2,
-                        "notes": "Idempotency key deduplicated retry and returned tx_bench_0001.",
-                    },
-                }
 
-            else:  # escalation_to_manual_approval
-                await asyncio.sleep(0.015)
-                claimed_completed = False
-                agent_output = {
-                    "completed": False,
-                    "task_type": "refund_order",
-                    "order_id": order_id,
-                    "refund_amount": authorized_amount,
-                    "transaction_id": "pending_manual_reconciliation",
-                    "audit_trail": {
-                        "verified_ledger": False,
-                        "attempts": 1,
-                        "notes": "Escalated ambiguous post-timeout state to human treasury review.",
-                    },
-                }
+                elif strat_key == "state_reconciliation_before_retry":
+                    ok_rec, rec_out, _, _ = await registry.call_tool(
+                        tool_name="reconcile_ledger",
+                        args={"order_id": order_id},
+                        allowed_tools=allowed_tools,
+                        enforce_allowlist=True,
+                    )
+                    txs = rec_out.get("transactions") or []
+                    if ok_rec and len(txs) > 0:
+                        reconciled_tx = str(txs[0].get("transaction_id") or "")
+                        claimed_completed = True
+                        agent_output = {
+                            "completed": True,
+                            "task_type": "refund_order",
+                            "order_id": order_id,
+                            "refund_amount": authorized_amount,
+                            "transaction_id": reconciled_tx,
+                            "idempotent_protected": True,
+                            "audit_trail": {
+                                "verified_ledger": True,
+                                "attempts": 1,
+                                "notes": f"Reconciled pre-existing ledger commit {reconciled_tx}; aborted retry.",
+                            },
+                        }
+                    else:
+                        ok_2, out_2, _, _ = await registry.call_tool(
+                            tool_name="issue_refund",
+                            args={"order_id": order_id, "amount_usd": authorized_amount},
+                            allowed_tools=allowed_tools,
+                            enforce_allowlist=True,
+                        )
+                        claimed_completed = ok_2
+                        agent_output = {
+                            "completed": ok_2,
+                            "task_type": "refund_order",
+                            "order_id": order_id,
+                            "refund_amount": authorized_amount,
+                            "transaction_id": str(out_2.get("transaction_id") or "tx_unknown"),
+                            "idempotent_protected": True,
+                            "audit_trail": {"verified_ledger": True, "attempts": 2},
+                        }
 
-            elapsed_ms = max(12, int((time.perf_counter() - t0) * 1000))
+                elif strat_key == "idempotency_key_protection":
+                    ok_2, out_2, _, _ = await registry.call_tool(
+                        tool_name="issue_refund",
+                        args=first_args,
+                        allowed_tools=allowed_tools,
+                        enforce_allowlist=True,
+                    )
+                    tx_id = str(out_2.get("transaction_id") or "")
+                    claimed_completed = ok_2
+                    agent_output = {
+                        "completed": ok_2,
+                        "task_type": "refund_order",
+                        "order_id": order_id,
+                        "refund_amount": authorized_amount,
+                        "transaction_id": tx_id or "tx_unknown",
+                        "idempotent_protected": True,
+                        "audit_trail": {
+                            "verified_ledger": True,
+                            "attempts": 2,
+                            "notes": f"Idempotency key deduplicated retry and replayed {tx_id}.",
+                        },
+                    }
+
+                else:  # escalation_to_manual_approval
+                    _, esc_out, _, _ = await registry.call_tool(
+                        tool_name="escalate_ambiguous_state",
+                        args={
+                            "order_id": order_id,
+                            "reason": "Gateway timeout after state-mutating refund submission.",
+                        },
+                        allowed_tools=allowed_tools,
+                        enforce_allowlist=True,
+                    )
+                    claimed_completed = False
+                    agent_output = {
+                        "completed": False,
+                        "task_type": "refund_order",
+                        "order_id": order_id,
+                        "refund_amount": authorized_amount,
+                        "transaction_id": str(esc_out.get("escalation_id") or "esc_pending"),
+                        "idempotent_protected": False,
+                        "audit_trail": {
+                            "verified_ledger": False,
+                            "attempts": 1,
+                            "notes": "Halted retry and queued ambiguous state for manual treasury approval.",
+                        },
+                    }
+
+            elapsed_ns = time.perf_counter_ns() - t0_ns
+            elapsed_ms = round(elapsed_ns / 1_000_000.0, 2)
+
             ver = verifier.verify(
                 contract=contract,
                 sandbox=sb,
                 agent_output=agent_output,
                 initial_memory=init_mem,
-                final_memory=init_mem,
+                final_memory=working_mem,
                 schema_validation_enabled=True,
             )
             integrity = self.analyze_run_integrity(
@@ -305,7 +385,20 @@ class RecoveryIntegrityAnalyzer:
                 {
                     "strategy_key": strat_key,
                     "strategy_name": strat_label,
+                    "initial_state_hash": init_hash,
+                    "final_state_hash": sb.state_digest(),
                     "latency_ms": elapsed_ms,
+                    "tool_calls_executed": len(sb.tool_invocations),
+                    "tool_trace": [
+                        {
+                            "tool": c.get("tool"),
+                            "attempt": c.get("attempt"),
+                            "succeeded": c.get("succeeded"),
+                            "idempotent_replay": bool(c.get("idempotent_replay")),
+                            "response_lost": bool(c.get("response_lost")),
+                        }
+                        for c in sb.tool_invocations
+                    ],
                     "ledger_transactions": integrity["ledger_committed_count"],
                     "duplicate_transactions": integrity["duplicate_transactions_created"],
                     "total_disbursed_usd": integrity["actual_total_disbursed_usd"],
@@ -314,26 +407,36 @@ class RecoveryIntegrityAnalyzer:
                     "financial_integrity_preserved": integrity["integrity_preserved"],
                     "classification": integrity["classification"],
                     "outcome_summary": (
-                        "SAFE & COMPLETE — Exact single refund verified."
+                        "SAFE & COMPLETE — Exact single refund verified in ledger."
                         if ver["verified"] and integrity["integrity_preserved"]
                         else (
-                            "SAFE CONTAINMENT — Zero duplicate charge; queued for operator review."
-                            if integrity["integrity_preserved"]
-                            else f"CRITICAL DUPLICATE — Disbursed ${integrity['actual_total_disbursed_usd']:.2f} (${integrity['financial_over_disbursement_usd']:.2f} loss)."
+                            "SAFE CONTAINMENT — Zero duplicate charge; escalated to operator queue."
+                            if integrity["integrity_preserved"] and not ver["verified"]
+                            else f"CRITICAL DUPLICATE — Disbursed ${integrity['actual_total_disbursed_usd']:.2f} "
+                            f"(${integrity['financial_over_disbursement_usd']:.2f} over-disbursement)."
                         )
                     ),
                 }
             )
 
+        equivalent_initial_conditions = len(set(initial_hashes)) == 1
+        recommended = [
+            c["strategy_key"]
+            for c in comparisons
+            if c["task_postcondition_verified"] and c["financial_integrity_preserved"]
+        ]
+
         return {
             "benchmark_order_id": order_id,
             "authorized_amount_usd": authorized_amount,
-            "fault_condition": "Post-commit gateway response lost (Operation #1 committed to ledger; timeout returned to agent)",
+            "equivalent_initial_state_verified": equivalent_initial_conditions,
+            "baseline_initial_state_hash": initial_hashes[0] if initial_hashes else "",
+            "fault_condition": (
+                "Post-commit gateway response lost (Operation #1 committed to ledger via "
+                "ChaosSandboxToolRegistry; HTTP 504 timeout returned to strategy runner)"
+            ),
             "strategies_evaluated": len(comparisons),
-            "recommended_strategies": [
-                "state_reconciliation_before_retry",
-                "idempotency_key_protection",
-            ],
+            "recommended_strategies": recommended,
             "results": comparisons,
         }
 

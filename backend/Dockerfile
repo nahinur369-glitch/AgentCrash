@@ -13,6 +13,7 @@ RUN pip install --no-cache-dir --upgrade pip && \
     pip install --no-cache-dir -r /app/requirements.txt
 
 COPY app /app/app
+COPY external_financial_agent /app/external_financial_agent
 COPY tests /app/tests
 
 RUN chown -R actuser:actgroup /app

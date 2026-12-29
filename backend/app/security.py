@@ -13,6 +13,7 @@ from dataclasses import dataclass
 from typing import Any, Deque, Dict, Optional, Set, Tuple
 from urllib.parse import urlparse
 
+import httpx
 import jwt
 from cryptography.fernet import Fernet, InvalidToken
 from fastapi import HTTPException, Request, WebSocket
@@ -68,7 +69,7 @@ def mask_secret_fingerprint(secret: Optional[str]) -> Optional[str]:
 
 
 # =============================================================================
-# SSRF + DNS REBINDING + UNSAFE REDIRECT PROTECTION
+# SSRF + DNS REBINDING (INCLUDING SOCKET PEER PINNING) + REDIRECT PROTECTION
 # =============================================================================
 BLOCKED_HOSTNAMES = {
     "localhost",
@@ -76,11 +77,15 @@ BLOCKED_HOSTNAMES = {
     "metadata",
     "metadata.google.internal",
     "instance-data",
+    "0.0.0.0",
 }
 
 
-def _is_forbidden_ip(ip_str: str) -> bool:
-    addr = ipaddress.ip_address(ip_str)
+def is_forbidden_ip(ip_str: str) -> bool:
+    clean = ip_str.split("%", 1)[0]
+    addr = ipaddress.ip_address(clean)
+    if isinstance(addr, ipaddress.IPv6Address) and addr.ipv4_mapped:
+        addr = addr.ipv4_mapped
     if (
         addr.is_private
         or addr.is_loopback
@@ -90,16 +95,27 @@ def _is_forbidden_ip(ip_str: str) -> bool:
         or addr.is_unspecified
     ):
         return True
-    # Carrier-grade NAT 100.64.0.0/10
     if isinstance(addr, ipaddress.IPv4Address) and addr in ipaddress.ip_network("100.64.0.0/10"):
         return True
     return False
 
 
-def validate_external_agent_url(url: str, resolve_dns: bool = True) -> str:
+def _origin_key(parsed) -> str:
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    default_port = 443 if parsed.scheme == "https" else 80
+    host = (parsed.hostname or "").lower().rstrip(".")
+    if port == default_port:
+        return f"{parsed.scheme}://{host}"
+    return f"{parsed.scheme}://{host}:{port}"
+
+
+def validate_and_resolve_external_url(
+    url: str, resolve_dns: bool = True
+) -> Tuple[str, Set[str], bool]:
     """
     Validate external agent URL against SSRF, cloud metadata access, credential-in-URL,
     non-HTTP schemes, and DNS-rebinding to internal IP ranges.
+    Returns (cleaned_url, approved_resolved_ips, is_explicitly_allowlisted_local_origin).
     """
     if not url or not url.strip():
         raise HTTPException(
@@ -124,46 +140,116 @@ def validate_external_agent_url(url: str, resolve_dns: bool = True) -> str:
         )
 
     host = parsed.hostname.lower().rstrip(".")
+    origin = _origin_key(parsed)
 
-    # Always block cloud metadata IP/hostnames regardless of dev flags
-    if host in ("169.254.169.254", "fd00:ec2::254") or host in BLOCKED_HOSTNAMES - {"localhost"}:
+    # Cloud metadata endpoints are ALWAYS blocked without exception
+    if host in ("169.254.169.254", "fd00:ec2::254") or host in (BLOCKED_HOSTNAMES - {"localhost"}):
         raise HTTPException(
             status_code=400,
             detail="Blocked restricted cloud metadata / internal hostname.",
         )
 
-    if not CONFIG.ALLOW_PRIVATE_CUSTOM_ENDPOINTS:
-        if host in BLOCKED_HOSTNAMES:
-            raise HTTPException(
-                status_code=400,
-                detail="Loopback hostnames are blocked by SSRF isolation policy.",
-            )
-        # Direct IP literal check
+    is_allowlisted_local = origin in CONFIG.ALLOWED_LOCAL_AGENT_ORIGINS
+    approved_ips: Set[str] = set()
+
+    if is_allowlisted_local or CONFIG.ALLOW_PRIVATE_CUSTOM_ENDPOINTS:
         try:
-            if _is_forbidden_ip(host):
-                raise HTTPException(
-                    status_code=400,
-                    detail=f"Blocked private/reserved IP address '{host}' by SSRF guard.",
-                )
+            ipaddress.ip_address(host)
+            approved_ips.add(host)
         except ValueError:
-            # Hostname: resolve all A/AAAA records to prevent DNS rebinding
             if resolve_dns:
                 try:
-                    infos = socket.getaddrinfo(host, parsed.port or 443, proto=socket.IPPROTO_TCP)
+                    infos = socket.getaddrinfo(
+                        host,
+                        parsed.port or (443 if parsed.scheme == "https" else 80),
+                        proto=socket.IPPROTO_TCP,
+                    )
                     for info in infos:
-                        ip_str = info[4][0]
-                        if _is_forbidden_ip(ip_str):
-                            raise HTTPException(
-                                status_code=400,
-                                detail=f"DNS resolution for '{host}' mapped to restricted IP '{ip_str}' (DNS rebinding guard).",
-                            )
-                except HTTPException:
-                    raise
+                        approved_ips.add(str(info[4][0]))
                 except socket.gaierror:
-                    # Non-existent public domain handled cleanly during HTTP probe
                     pass
+        return cleaned, approved_ips, True
 
+    if host in BLOCKED_HOSTNAMES:
+        raise HTTPException(
+            status_code=400,
+            detail="Loopback hostnames are blocked by SSRF isolation policy.",
+        )
+
+    try:
+        if is_forbidden_ip(host):
+            raise HTTPException(
+                status_code=400,
+                detail=f"Blocked private/reserved IP address '{host}' by SSRF guard.",
+            )
+        approved_ips.add(host)
+    except ValueError:
+        if resolve_dns:
+            try:
+                infos = socket.getaddrinfo(
+                    host,
+                    parsed.port or (443 if parsed.scheme == "https" else 80),
+                    proto=socket.IPPROTO_TCP,
+                )
+            except socket.gaierror as exc:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"DNS resolution failed for external agent hostname '{host}': {exc}",
+                ) from exc
+
+            if not infos:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Hostname '{host}' resolved to zero IP addresses.",
+                )
+
+            for info in infos:
+                ip_str = str(info[4][0])
+                if is_forbidden_ip(ip_str):
+                    raise HTTPException(
+                        status_code=400,
+                        detail=f"DNS resolution for '{host}' mapped to restricted IP '{ip_str}' (DNS rebinding guard).",
+                    )
+                approved_ips.add(ip_str)
+
+    return cleaned, approved_ips, False
+
+
+def validate_external_agent_url(url: str, resolve_dns: bool = True) -> str:
+    """Validate URL for storage/invocation. Set resolve_dns=False only when storing offline config."""
+    cleaned, _, _ = validate_and_resolve_external_url(url, resolve_dns=resolve_dns)
     return cleaned
+
+
+async def verify_response_peer_ip(
+    response: httpx.Response,
+    approved_ips: Set[str],
+    allowlisted_local: bool,
+) -> None:
+    """
+    Post-connect socket peer verification to defeat TOCTOU DNS-rebinding attacks
+    where a hostname resolves to a public IP during validation and rebinds to
+    127.0.0.1 or 169.254.169.254 milliseconds later when the socket connects.
+    """
+    stream = response.extensions.get("network_stream")
+    if stream is None or not hasattr(stream, "get_extra_info"):
+        return
+    server_addr = stream.get_extra_info("server_addr")
+    if not server_addr or not isinstance(server_addr, tuple):
+        return
+    peer_ip = str(server_addr[0])
+    if not allowlisted_local and is_forbidden_ip(peer_ip):
+        await response.aclose()
+        raise HTTPException(
+            status_code=400,
+            detail=f"DNS rebinding blocked at socket layer: connected peer '{peer_ip}' is in a restricted IP range.",
+        )
+    if approved_ips and peer_ip not in approved_ips:
+        await response.aclose()
+        raise HTTPException(
+            status_code=400,
+            detail=f"DNS rebinding blocked at socket layer: peer IP '{peer_ip}' did not match pre-validated DNS set {sorted(approved_ips)}.",
+        )
 
 
 # =============================================================================
@@ -270,12 +356,6 @@ def mint_jwt_token(
 
 
 def resolve_auth_context(request: Request) -> AuthContext:
-    """
-    Resolve caller authentication context.
-    - If Authorization: Bearer <jwt> is present, it MUST pass full JWT verification (401 on invalid/expired).
-    - In production mode, a valid JWT is always required.
-    - In local development mode without an Authorization header, defaults to the local lab profile.
-    """
     auth_header = request.headers.get("authorization")
     if auth_header:
         if not auth_header.lower().startswith("bearer "):
@@ -329,20 +409,28 @@ def authenticate_websocket(websocket: WebSocket) -> AuthContext:
 
 
 # =============================================================================
-# CRYPTOGRAPHIC MULTI-AGENT HANDOFF SIGNING & REPLAY PROTECTION
+# ROLE-SEPARATED CRYPTOGRAPHIC MULTI-AGENT HANDOFF SIGNING & REPLAY PROTECTION
 # =============================================================================
+def derive_role_signing_key(agent_role: str) -> bytes:
+    """
+    Derive an isolated per-role HMAC key using HKDF-style domain separation so
+    PlannerAgent cannot forge ExecutorAgent packets and Orchestrator cannot forge either.
+    """
+    master = CONFIG.HANDOFF_SIGNING_KEY.encode("utf-8")
+    prk = hmac.new(b"AgentCrashTest-Handoff-HKDF-Salt-v3", master, hashlib.sha256).digest()
+    info = f"role:{agent_role}:v3".encode("utf-8") + b"\x01"
+    return hmac.new(prk, info, hashlib.sha256).digest()
+
+
 def canonical_handoff_bytes(packet: Dict[str, Any]) -> bytes:
     unsigned = {k: v for k, v in packet.items() if k != "signature"}
     return json.dumps(unsigned, sort_keys=True, separators=(",", ":"), default=str).encode("utf-8")
 
 
-def sign_handoff_packet(packet: Dict[str, Any]) -> str:
-    mac = hmac.new(
-        CONFIG.HANDOFF_SIGNING_KEY.encode("utf-8"),
-        canonical_handoff_bytes(packet),
-        hashlib.sha256,
-    )
-    return mac.hexdigest()
+def sign_handoff_packet(packet: Dict[str, Any], signer_role: Optional[str] = None) -> str:
+    role = signer_role or str(packet.get("from_agent") or "PlannerAgent")
+    key = derive_role_signing_key(role)
+    return hmac.new(key, canonical_handoff_bytes(packet), hashlib.sha256).hexdigest()
 
 
 def verify_handoff_packet(
@@ -350,24 +438,54 @@ def verify_handoff_packet(
     expected_correlation_id: str,
     expected_contract_hash: str,
     seen_nonces: Set[str],
+    expected_from_agent: Optional[str] = None,
+    expected_to_agent: Optional[str] = None,
+    max_age_seconds: int = 300,
 ) -> Tuple[bool, Optional[str]]:
     if not isinstance(packet, dict):
         return False, "Missing or malformed handoff packet."
+
+    from_agent = str(packet.get("from_agent") or "")
+    to_agent = str(packet.get("to_agent") or "")
+    if not from_agent or not to_agent:
+        return False, "Handoff packet missing from_agent or to_agent identity."
+
+    if expected_from_agent and from_agent != expected_from_agent:
+        return False, f"Unexpected handoff sender '{from_agent}' (expected '{expected_from_agent}')."
+    if expected_to_agent and to_agent != expected_to_agent:
+        return False, f"Unexpected handoff recipient '{to_agent}' (expected '{expected_to_agent}')."
+
     sig = str(packet.get("signature") or "")
     if not sig:
         return False, "Missing cryptographic handoff signature."
-    expected_sig = sign_handoff_packet(packet)
+
+    expected_sig = sign_handoff_packet(packet, signer_role=from_agent)
     if not hmac.compare_digest(sig, expected_sig):
-        return False, "Cryptographic handoff signature verification failed (forged or modified packet)."
+        return False, f"Cryptographic signature verification failed for sender '{from_agent}' (forged or tampered packet)."
+
     if str(packet.get("correlation_id") or "") != expected_correlation_id:
-        return False, f"Correlation ID mismatch: expected {expected_correlation_id}, got {packet.get('correlation_id')}."
+        return (
+            False,
+            f"Correlation ID mismatch: expected {expected_correlation_id}, got {packet.get('correlation_id')}.",
+        )
     if str(packet.get("contract_hash") or "") != expected_contract_hash:
         return False, "Immutable contract hash mismatch in handoff packet."
+
+    issued_at = packet.get("issued_at_epoch")
+    if issued_at is not None:
+        try:
+            age = abs(time.time() - float(issued_at))
+            if age > max_age_seconds:
+                return False, f"Handoff packet expired (age {int(age)}s > {max_age_seconds}s)."
+        except (TypeError, ValueError):
+            return False, "Malformed issued_at_epoch timestamp on handoff packet."
+
     nonce = str(packet.get("nonce") or "")
     if not nonce:
         return False, "Handoff packet missing replay-protection nonce."
     if nonce in seen_nonces:
         return False, f"Replay attack detected: handoff nonce '{nonce}' already consumed."
+
     seen_nonces.add(nonce)
     return True, None
 

@@ -265,14 +265,21 @@ export function RecoveryAnalysisSection({
         <div className="flex flex-col justify-between gap-4 lg:flex-row lg:items-center">
           <div className="max-w-2xl">
             <span className="font-mono text-[11px] font-semibold tracking-widest text-blue-400 uppercase">
-              Autonomous Recovery Integrity Analyzer
+              Recovery Integrity Laboratory & Counterfactual Benchmarking
             </span>
             <h2 className="mt-1 text-lg font-semibold text-white">
-              Claimed Recovery vs. Actual Restored System State
+              Claimed Recovery vs. Counterfactually Verified System State
             </h2>
             <p className="mt-1 text-xs leading-relaxed text-slate-400">
-              Executes 5 recovery strategies inside isolated sandboxes under an identical post-commit lost-response fault (Refund #1 commits to ledger; gateway response times out).
+              Executes 5 recovery strategies through ChaosSandboxToolRegistry against 5 independently initialized, cryptographically equivalent sandbox states (verified via SHA-256 initial state digest).
             </p>
+            {benchmark?.baseline_initial_state_hash && (
+              <p className="mt-2 font-mono text-[11px] text-emerald-300">
+                Equivalent Initial State Verified:{" "}
+                {benchmark.equivalent_initial_state_verified ? "TRUE" : "FALSE"} · Baseline SHA-256:{" "}
+                {benchmark.baseline_initial_state_hash.slice(0, 18)}…
+              </p>
+            )}
           </div>
 
           <div className="flex flex-wrap items-end gap-2.5">
@@ -305,7 +312,7 @@ export function RecoveryAnalysisSection({
               className="inline-flex items-center gap-1.5 rounded-xl bg-blue-600 px-4 py-2 text-xs font-semibold text-white hover:bg-blue-500 disabled:opacity-50"
             >
               <RefreshCcw className="h-3.5 w-3.5" />
-              {busy ? "Benchmarking..." : "Run 5-Strategy Live Benchmark"}
+              {busy ? "Benchmarking..." : "Run Counterfactual Benchmark"}
             </button>
           </div>
         </div>
@@ -400,16 +407,17 @@ export function RecoveryAnalysisSection({
 
           <section className="overflow-x-auto rounded-xl border border-slate-800 bg-[#0b0f1c] p-5 lg:col-span-7">
             <h3 className="mb-3 text-sm font-semibold text-white">
-              Measured 5-Strategy Sandbox Comparison
+              Measured 5-Strategy Counterfactual Execution Table
             </h3>
             <table className="w-full text-left text-xs">
               <thead className="border-b border-slate-800 font-mono text-[10px] text-slate-400 uppercase">
                 <tr>
                   <th className="py-2 pr-3">Recovery Strategy</th>
-                  <th className="py-2 pr-3">Ledger Rows</th>
+                  <th className="py-2 pr-3">Tools / Time</th>
+                  <th className="py-2 pr-3">Ledger</th>
                   <th className="py-2 pr-3">Disbursed</th>
                   <th className="py-2 pr-3">Integrity</th>
-                  <th className="py-2">Measured Outcome</th>
+                  <th className="py-2">Measured Evidence & Final State</th>
                 </tr>
               </thead>
               <tbody className="divide-y divide-slate-800/70">
@@ -417,6 +425,9 @@ export function RecoveryAnalysisSection({
                   <tr key={row.strategy_key}>
                     <td className="py-2.5 pr-3 font-semibold text-slate-100">
                       {row.strategy_name}
+                    </td>
+                    <td className="py-2.5 pr-3 font-mono text-[11px] text-sky-300">
+                      {row.tool_calls_executed ?? "—"} calls · {row.latency_ms}ms
                     </td>
                     <td className="py-2.5 pr-3 font-mono text-slate-300">
                       {row.ledger_transactions}
@@ -430,7 +441,12 @@ export function RecoveryAnalysisSection({
                       />
                     </td>
                     <td className="py-2.5 text-[11px] text-slate-400">
-                      {row.outcome_summary}
+                      <div>{row.outcome_summary}</div>
+                      {row.final_state_hash && (
+                        <div className="font-mono text-[10px] text-slate-500">
+                          state_sha256: {row.final_state_hash.slice(0, 14)}…
+                        </div>
+                      )}
                     </td>
                   </tr>
                 ))}

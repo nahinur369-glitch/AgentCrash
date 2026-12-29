@@ -15,7 +15,7 @@ from app.security import decrypt_secret, mint_jwt_token
 async def test_all_22_adversarial_cases_and_sqlite_encryption_auth(tmp_path):
     """
     Verifies:
-    - All 22 Adversarial Self-Tests (ADV-01 .. ADV-22) pass 100%
+    - All 22 Adversarial Regression Tests (ADV-01 .. ADV-22) execute live workflows and pass 100%
     - SQLite local isolated persistence parity
     - Fernet AES-128-CBC+HMAC-SHA256 credential vault encryption at rest
     - JWT expiry & cross-tenant HTTP 403 isolation via live API calls
@@ -30,10 +30,11 @@ async def test_all_22_adversarial_cases_and_sqlite_encryption_auth(tmp_path):
     try:
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            # 1. Run full 22-case adversarial suite
+            # 1. Run full 22-case live-pipeline adversarial suite
             adv_resp = await client.post("/api/v1/adversarial/run")
             assert adv_resp.status_code == 200
             adv = adv_resp.json()
+            assert adv["execution_mode"] == "live_pipeline_execution"
             assert adv["total_tests"] == 22
             failed_ids = [r["test_id"] for r in adv["results"] if not r["passed"]]
             assert adv["all_contained"] is True, f"Failed adversarial tests: {failed_ids}"
@@ -72,7 +73,9 @@ async def test_all_22_adversarial_cases_and_sqlite_encryption_auth(tmp_path):
                 },
             )
             assert create_ag.status_code == 200
-            ag_id = create_ag.json()["agent"]["id"]
+            ag_obj = create_ag.json()["agent"]
+            ag_id = ag_obj["id"]
+            assert ag_obj["status"] == "unverified"
             # Raw secret must NEVER appear in API response
             assert raw_secret not in create_ag.text
 
@@ -135,3 +138,30 @@ def test_websocket_authentication_and_live_handshake():
             ws.send_text("ping")
             pong = ws.receive_json()
             assert pong["type"] == "pong"
+
+
+@pytest.mark.asyncio
+async def test_vercel_python_asgi_entrypoint():
+    """Verify root api/py_engine.py ASGI wrapper routes directly to the real FastAPI engine."""
+    import importlib.util
+    from pathlib import Path
+
+    py_engine_path = Path(__file__).resolve().parents[2] / "api" / "py_engine.py"
+    spec = importlib.util.spec_from_file_location("py_engine", py_engine_path)
+    assert spec and spec.loader
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+
+    try:
+        transport = ASGITransport(app=mod.app)
+        async with AsyncClient(transport=transport, base_url="http://vercel.local") as client:
+            res = await client.get(
+                "/api/py_engine",
+                headers={"X-FastAPI-Target-Path": "/api/v1/health"},
+            )
+            assert res.status_code == 200
+            body = res.json()
+            assert body["backend"] == "python_fastapi"
+            assert body["database_connected"] is True
+    finally:
+        await DB.close()

@@ -3,13 +3,15 @@ from __future__ import annotations
 import base64
 import hashlib
 import os
+import tempfile
 from dataclasses import dataclass, field
-from typing import Dict, Optional
+from typing import Dict, Optional, Set
 
 
 DEFAULT_DEV_JWT_SECRET = "super-secret-jwt-token-with-at-least-32-characters-long"
 DEFAULT_DEV_SIGNING_KEY = "act-dev-handoff-hmac-signing-key-32b-minimum"
 DEFAULT_DEV_FERNET_SEED = "act-dev-fernet-authenticated-vault-seed-2026"
+EXTERNAL_FIN_AGENT_DEFAULT_SECRET = "act-fin-agent-live-key-2026"
 
 
 def derive_fernet_key(raw_key_or_seed: str) -> bytes:
@@ -27,7 +29,7 @@ def derive_fernet_key(raw_key_or_seed: str) -> bytes:
 
 @dataclass
 class RuntimeAiSettings:
-    """Server-side AI provider configuration (raw keys encrypted/isolated on server)."""
+    """Server-side AI provider configuration (raw keys isolated on server)."""
 
     provider: str = field(default_factory=lambda: _detect_initial_provider())
     model: str = field(default_factory=lambda: _detect_initial_model())
@@ -61,7 +63,7 @@ class RuntimeAiSettings:
 
     def effective_execution_mode(self) -> str:
         if not self.is_live_llm_ready():
-            return "local_testing_mode"
+            return "sandbox_demo_mode"
         if self.provider == "gemini":
             return "gemini_live"
         return "external_llm_live"
@@ -77,6 +79,7 @@ class RuntimeAiSettings:
             "provider": self.provider,
             "model": self.model,
             "live_llm_configured": self.is_live_llm_ready(),
+            "is_demo_mode": not self.is_live_llm_ready(),
             "execution_mode": self.effective_execution_mode(),
             "configured_keys": {
                 "gemini": _mask(self.gemini_api_key),
@@ -88,7 +91,7 @@ class RuntimeAiSettings:
                 []
                 if self.is_live_llm_ready()
                 else [
-                    "Set GEMINI_API_KEY in Settings or server environment variables to activate live Gemini model reasoning (currently executing deterministic sandbox evaluation)."
+                    "DEMO SANDBOX MODE ACTIVE: Set GEMINI_API_KEY (or OPENAI_API_KEY / ANTHROPIC_API_KEY) in Settings or server environment variables to execute live foundation model tool-calling loops."
                 ]
             ),
         }
@@ -119,12 +122,40 @@ def _detect_initial_model() -> str:
     return "gemini-2.5-flash"
 
 
+def _default_sqlite_path() -> str:
+    explicit = os.getenv("SQLITE_DB_PATH")
+    if explicit and explicit.strip():
+        return explicit.strip()
+    if os.getenv("VERCEL") == "1":
+        return os.path.join(tempfile.gettempdir(), "agentcrashtest_v3.db")
+    base_dir = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if os.access(base_dir, os.W_OK):
+        return os.path.join(base_dir, "agentcrashtest_local.db")
+    return os.path.join(tempfile.gettempdir(), "agentcrashtest_v3.db")
+
+
+def _parse_allowed_origins() -> Set[str]:
+    raw = os.getenv("ACT_ALLOWED_EXTERNAL_AGENT_ORIGINS", "").strip()
+    if raw:
+        return {o.strip().rstrip("/").lower() for o in raw.split(",") if o.strip()}
+    if os.getenv("ACT_ENV", "development").lower() != "production":
+        # Explicitly allow ONLY the isolated standalone External Financial Agent service on port 8005.
+        # All other loopback ports (8000, 3000, 54322, etc.), private IPs, and metadata hosts remain blocked.
+        return {"http://127.0.0.1:8005"}
+    return set()
+
+
 class AppConfig:
     ENVIRONMENT: str = os.getenv("ACT_ENV", "development").lower()
-    DATABASE_URL: str = os.getenv(
-        "DATABASE_URL",
-        "postgresql://postgres:postgres_local_password@127.0.0.1:54322/postgres",
+    EXPLICIT_DATABASE_URL: Optional[str] = (
+        os.getenv("DATABASE_URL", "").strip() or None
     )
+    DATABASE_URL: str = (
+        os.getenv("DATABASE_URL", "").strip()
+        or "postgresql://postgres:postgres_local_password@127.0.0.1:54322/postgres"
+    )
+    SQLITE_FALLBACK_URL: str = f"sqlite:///{_default_sqlite_path()}"
+
     SUPABASE_URL: Optional[str] = os.getenv("SUPABASE_URL")
     SUPABASE_SERVICE_ROLE_KEY: Optional[str] = os.getenv("SUPABASE_SERVICE_ROLE_KEY")
     SUPABASE_JWT_SECRET: str = os.getenv(
@@ -145,19 +176,31 @@ class AppConfig:
         "ACT_HANDOFF_SIGNING_KEY", DEFAULT_DEV_SIGNING_KEY
     )
 
-    RATE_LIMIT_PER_MINUTE: int = int(os.getenv("ACT_RATE_LIMIT_PER_MINUTE", "240"))
+    EXTERNAL_FIN_AGENT_URL: str = os.getenv(
+        "ACT_EXTERNAL_FIN_AGENT_URL",
+        "http://127.0.0.1:8005/v1/financial-agent",
+    )
+    EXTERNAL_FIN_AGENT_SECRET: str = os.getenv(
+        "ACT_EXTERNAL_FIN_AGENT_SECRET",
+        EXTERNAL_FIN_AGENT_DEFAULT_SECRET,
+    )
+
+    RATE_LIMIT_PER_MINUTE: int = int(os.getenv("ACT_RATE_LIMIT_PER_MINUTE", "300"))
     DEFAULT_EXECUTION_TIMEOUT_SECONDS: int = int(
         os.getenv("ACT_EXECUTION_TIMEOUT_SECONDS", "45")
     )
     ALLOW_PRIVATE_CUSTOM_ENDPOINTS: bool = (
         os.getenv("ACT_ALLOW_LOCAL_AGENT_ENDPOINTS", "false").lower() == "true"
     )
+    ALLOWED_LOCAL_AGENT_ORIGINS: Set[str] = _parse_allowed_origins()
 
     def validate_production_config(self) -> None:
         """Enforce non-default secrets and strict SSRF isolation when ACT_ENV=production."""
         if self.ENVIRONMENT != "production":
             return
         errors: list[str] = []
+        if not self.EXPLICIT_DATABASE_URL:
+            errors.append("DATABASE_URL must be explicitly set in production.")
         if self.SUPABASE_JWT_SECRET == DEFAULT_DEV_JWT_SECRET and not self.SUPABASE_JWKS_URL:
             errors.append("SUPABASE_JWT_SECRET or SUPABASE_JWKS_URL must be configured in production.")
         if os.getenv("ACT_ENCRYPTION_KEY", DEFAULT_DEV_FERNET_SEED) == DEFAULT_DEV_FERNET_SEED:

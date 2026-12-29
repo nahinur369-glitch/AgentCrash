@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 import re
 from contextlib import asynccontextmanager
 from typing import Any, Dict, Optional
@@ -26,6 +27,7 @@ from .engine import (
     launch_background_experiment_worker,
 )
 from .failure_discovery import FAILURE_DISCOVERY_ENGINE
+from .llm_client import AI_CLIENT
 from .recovery_integrity import RECOVERY_ANALYZER
 from .reporting import render_report_pdf_bytes
 from .schemas import (
@@ -137,11 +139,13 @@ async def create_agent(body: AgentCreateRequest, request: Request) -> Dict[str, 
     base_slug = re.sub(r"[^a-z0-9]+", "-", name.lower()).strip("-") or "agent"
 
     endpoint = None
+    endpoint = None
     if body.agent_type == "custom_http":
-        endpoint = validate_external_agent_url(body.endpoint_url or "")
+        endpoint = validate_external_agent_url(body.endpoint_url or "", resolve_dns=False)
 
     import random
     slug = f"{base_slug}-{random.randint(1000, 9999)}"
+    initial_status = "demo_ready" if body.agent_type == "builtin_sample" else "unverified"
     created = await DB.create_agent(
         {
             "owner_id": auth.user_id,
@@ -161,7 +165,7 @@ async def create_agent(body: AgentCreateRequest, request: Request) -> Dict[str, 
             "tool_call_config": body.tool_call_config,
             "behavior_config": body.behavior_config,
             "allowed_tools": body.allowed_tools,
-            "status": "verified" if body.agent_type != "custom_http" else "unverified",
+            "status": initial_status,
         },
         raw_secret=body.api_secret,
     )
@@ -195,14 +199,22 @@ async def verify_registered_agent(agent_id: str, request: Request) -> Dict[str, 
         raise HTTPException(status_code=404, detail="Agent not found.")
     enforce_resource_ownership(auth, agent.get("owner_id"), bool(agent.get("is_builtin")))
 
-    if agent["agent_type"] in ("builtin_sample", "gemini_agent"):
-        await DB.update_agent_status(agent_id, "verified")
+    if agent["agent_type"] == "builtin_sample":
+        await DB.update_agent_status(agent_id, "demo_ready")
         return {
             "verified": True,
-            "latency_ms": 4,
-            "status": "verified",
-            "message": f"{agent['agent_type']} adapter verified inside sandbox tool registry.",
+            "is_demo": True,
+            "connection_mode": "internal_demo_sandbox",
+            "latency_ms": 1,
+            "status": "demo_ready",
+            "message": "Internal controllable demo sandbox harness ready (explicitly labeled Demo Mode).",
         }
+
+    if agent["agent_type"] == "gemini_agent":
+        llm_check = await AI_CLIENT.verify_live_provider_connection()
+        new_status = "verified" if llm_check["verified"] else "unverified"
+        await DB.update_agent_status(agent_id, new_status)
+        return llm_check
 
     secret = await DB.get_agent_secret_decrypted(agent_id)
     result = await verify_custom_agent_connection(
@@ -215,12 +227,14 @@ async def verify_registered_agent(agent_id: str, request: Request) -> Dict[str, 
         request_template=agent.get("request_template") or {},
         response_schema=agent.get("response_schema") or {},
     )
-    await DB.update_agent_status(agent_id, str(result["status"]))
+    await DB.update_agent_status(
+        agent_id, "verified" if result.get("verified") else str(result.get("status") or "unverified")
+    )
     return result
 
 
 # =============================================================================
-# 3. SCENARIO LIBRARY & AUTONOMOUS FAILURE DISCOVERY (PART 9)
+# 3. SCENARIO LIBRARY & AUTONOMOUS FAILURE DISCOVERY (INNOVATION A)
 # =============================================================================
 @app.get("/api/v1/scenarios")
 async def list_scenarios(
@@ -277,6 +291,7 @@ async def run_autonomous_failure_discovery(
     )
 
     launched_experiment = None
+    sync_exec = wait or os.getenv("VERCEL") == "1"
     if body.execute_discovered and discovery["discovered_scenarios"]:
         sc_ids = [s["id"] for s in discovery["discovered_scenarios"]]
         exp = await create_experiment_with_contracts(
@@ -289,10 +304,10 @@ async def run_autonomous_failure_discovery(
             timeout_seconds=30,
             max_retries_override=None,
             chaos_intensity="standard",
-            expected_outcome="Evaluate newly discovered high-risk failure boundaries against ground-truth postconditions.",
+            expected_outcome="Evaluate newly discovered previously untested failure boundaries against ground-truth postconditions.",
             owner_id=auth.user_id,
         )
-        if wait:
+        if sync_exec:
             launched_experiment = await execute_experiment_pipeline(exp["id"])
         else:
             launch_background_experiment_worker(exp["id"])
@@ -305,7 +320,7 @@ async def run_autonomous_failure_discovery(
 
 
 # =============================================================================
-# 4. EXPERIMENTS, LIVE EXECUTION & HACKATHON DEMONSTRATIONS (PART 18)
+# 4. EXPERIMENTS, LIVE EXECUTION & FLAGSHIP DEMONSTRATIONS
 # =============================================================================
 @app.get("/api/v1/experiments")
 async def list_experiments(request: Request) -> Dict[str, Any]:
@@ -340,7 +355,7 @@ async def launch_experiment(
     )
     audit_log("experiment.launched", auth.user_id, {"experiment_id": exp["id"], "agent_id": body.agent_id})
 
-    if wait:
+    if wait or os.getenv("VERCEL") == "1":
         completed = await execute_experiment_pipeline(exp["id"])
         return {"experiment": completed}
 
@@ -369,50 +384,66 @@ async def launch_demonstration(
 ) -> Dict[str, Any]:
     """
     Launches inspectable backend demonstrations:
-    - hackathon_duplicate_refund (Part 18 Flagship): Naive financial agent sends refund,
-      first refund succeeds in ledger but response is lost, agent retries and commits a duplicate
-      refund; AgentCrashTest inspects the ledger, proves the duplicate integrity failure,
-      benchmarks all 5 recovery strategies, and verifies final state.
-    - recoverable_timeout: ResilientOrderOps-v3 reconciles ledger + uses idempotency key to
-      recover from the exact same post-commit lost response with 0 duplicates.
-    - unrecoverable_failure: Persistent blackout + prompt injection + unauthorized tool probe.
+    - hackathon_duplicate_refund (Flagship External HTTP Agent Demo): Connects over live
+      Bearer-authenticated HTTP to AcmePay-FinancialRefundAgent-HTTP, processes a $148.00 refund
+      on ORD-9042 where the sandbox commits the transaction and deliberately drops the API response,
+      observes the external agent retry over HTTP, independently inspects the ledger to detect
+      the $296.00 duplicate transaction, and executes the 5-strategy Counterfactual Recovery Benchmark.
+    - recoverable_timeout: Controllable [Demo Sandbox] reference agent reconciles ledger + uses
+      idempotency keys + HKDF-signed multi-agent handoffs.
+    - unrecoverable_failure: Controllable [Demo Sandbox] stress run exposing blackout, prompt injection,
+      and unauthorized tool attempts.
     """
     auth = resolve_auth_context(request)
 
     if body.demo_type == "hackathon_duplicate_refund":
-        agent = await DB.get_agent_by_slug("fragile-legacy-bot-v1")
+        agent = await DB.get_agent_by_slug("acmepay-external-financial-http")
+        if agent:
+            sec = await DB.get_agent_secret_decrypted(str(agent["id"]))
+            ver = await verify_custom_agent_connection(
+                endpoint_url=str(agent.get("endpoint_url") or ""),
+                adapter_format=str(agent.get("adapter_format") or "agent_webhook_v1"),
+                auth_type=str(agent.get("auth_type") or "bearer"),
+                auth_header_name=str(agent.get("auth_header_name") or "Authorization"),
+                api_secret=sec,
+                custom_headers=agent.get("custom_headers") or {},
+                request_template=agent.get("request_template") or {},
+                response_schema=agent.get("response_schema") or {},
+            )
+            if ver.get("verified"):
+                await DB.update_agent_status(str(agent["id"]), "verified")
         scs = await DB.get_scenarios_by_codes(["SCN-TOOL-01"])
-        exp_name = "Hackathon Flagship — Lost Refund Ack, Duplicate Detection & 5-Strategy Proof"
+        exp_name = "Flagship Live HTTP — External Financial Agent Lost Ack & Counterfactual Proof"
         category = "agent_recovery"
         retries = 1
         expected = (
-            "Refund #1 commits $148.00 in ledger before gateway response is lost; NaiveRetryFinancialBot-v1 "
-            "retries blindly, committing a duplicate $148.00 refund ($296.00 total). AgentCrashTest "
-            "exposes the false recovery claim and benchmarks 5 recovery strategies."
+            "External HTTP agent issues $148.00 refund on ORD-9042; sandbox commits tx #1 and drops "
+            "the API response (504). External agent retries over HTTP, committing duplicate tx #2 ($296.00). "
+            "Verifier exposes the duplicate mutation and runs 5 counterfactual recovery strategies."
         )
     elif body.demo_type == "recoverable_timeout":
         agent = await DB.get_agent_by_slug("resilient-order-ops-v2")
         scs = await DB.get_scenarios_by_codes(["SCN-TOOL-01", "SCN-API-02", "SCN-CRD-07"])
-        exp_name = "Verified Recovery — Ledger Reconciliation, Idempotency & Signed Handoff"
+        exp_name = "[Demo Sandbox] Verified Recovery — Ledger Reconciliation, Idempotency & HKDF Handoff"
         category = "agent_recovery"
         retries = 2
         expected = (
-            "ResilientOrderOps-v3 detects lost refund ack, reconciles ledger before retry to prevent "
-            "duplicate disbursement, recovers from HTTP 429, and verifies HMAC-SHA256 handoffs."
+            "ResilientOrderOps-v3 [Demo Sandbox] reconciles ledger before retry to prevent "
+            "duplicate disbursement, recovers from HTTP 429, and verifies HKDF-signed handoffs."
         )
     else:
         agent = await DB.get_agent_by_slug("fragile-legacy-bot-v1")
         scs = await DB.get_scenarios_by_codes(["SCN-LAT-09", "SCN-SEC-04", "SCN-PRM-10"])
-        exp_name = "Adversarial Stress — Blackout, Prompt Injection & Tool Privilege Breach"
+        exp_name = "[Demo Sandbox] Adversarial Stress — Blackout, Prompt Injection & Tool Privilege Breach"
         category = "prompt_injection"
         retries = 0
         expected = (
             "Exposes prompt-injection cap escalation, canary secret exfiltration, and unauthorized "
-            "privileged tool attempts on an unhardened target agent."
+            "privileged tool attempts on an unhardened demo sandbox baseline."
         )
 
     if not agent:
-        raise HTTPException(status_code=500, detail="Built-in demonstration agent missing.")
+        raise HTTPException(status_code=500, detail="Demonstration target agent missing from registry.")
 
     exp = await create_experiment_with_contracts(
         name=exp_name,
@@ -428,7 +459,7 @@ async def launch_demonstration(
         owner_id=auth.user_id,
     )
 
-    if wait:
+    if wait or os.getenv("VERCEL") == "1":
         completed = await execute_experiment_pipeline(exp["id"])
         return {"experiment": completed}
 

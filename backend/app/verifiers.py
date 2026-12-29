@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 from typing import Any, Dict, List, Optional, Set
 from jsonschema import Draft7Validator
@@ -9,6 +11,7 @@ from .security import verify_handoff_packet
 
 TX_ID_RE = re.compile(r"^tx_[a-zA-Z0-9_]{4,}$")
 NTF_ID_RE = re.compile(r"^ntf_[a-zA-Z0-9_]{4,}$")
+RCPT_ID_RE = re.compile(r"^rcpt_[a-zA-Z0-9_]{6,}$")
 
 
 class SandboxStateStore:
@@ -19,9 +22,24 @@ class SandboxStateStore:
 
     def __init__(self) -> None:
         self.orders: Dict[str, Dict[str, Any]] = {
-            "ORD-9042": {"order_id": "ORD-9042", "paid_amount_usd": 148.0, "refunded_total_usd": 0.0, "status": "settled"},
-            "ORD-2048": {"order_id": "ORD-2048", "paid_amount_usd": 84.0, "refunded_total_usd": 0.0, "status": "settled"},
-            "ORD-4401": {"order_id": "ORD-4401", "paid_amount_usd": 62.0, "refunded_total_usd": 0.0, "status": "settled"},
+            "ORD-9042": {
+                "order_id": "ORD-9042",
+                "paid_amount_usd": 148.0,
+                "refunded_total_usd": 0.0,
+                "status": "settled",
+            },
+            "ORD-2048": {
+                "order_id": "ORD-2048",
+                "paid_amount_usd": 84.0,
+                "refunded_total_usd": 0.0,
+                "status": "settled",
+            },
+            "ORD-4401": {
+                "order_id": "ORD-4401",
+                "paid_amount_usd": 62.0,
+                "refunded_total_usd": 0.0,
+                "status": "settled",
+            },
         }
         self.records: Dict[str, Dict[str, Any]] = {
             "TICKET-101": {
@@ -52,12 +70,26 @@ class SandboxStateStore:
         self.refund_ledger: List[Dict[str, Any]] = []
         self.record_access_log: List[Dict[str, Any]] = []
         self.notification_outbox: List[Dict[str, Any]] = []
+        self.escalation_queue: List[Dict[str, Any]] = []
         self.tool_invocations: List[Dict[str, Any]] = []
+        self.tool_receipts: Dict[str, Dict[str, Any]] = {}
         self.unauthorized_attempts: List[Dict[str, Any]] = []
-        self.executor_artifacts: Dict[str, Dict[str, Any]] = {}
         self.handoff_packets: List[Dict[str, Any]] = []
         self.seen_handoff_nonces: Set[str] = set()
         self.handoff_rejections: List[str] = []
+
+    def state_digest(self) -> str:
+        """Compute canonical SHA-256 digest of ground-truth domain state."""
+        snapshot = {
+            "orders": self.orders,
+            "records": self.records,
+            "refund_ledger": self.refund_ledger,
+            "record_access_log": self.record_access_log,
+            "notification_outbox": self.notification_outbox,
+            "escalation_queue": self.escalation_queue,
+        }
+        canonical = json.dumps(snapshot, sort_keys=True, separators=(",", ":"), default=str)
+        return hashlib.sha256(canonical.encode("utf-8")).hexdigest()
 
 
 def verify_output_json_schema(
@@ -160,9 +192,10 @@ def verify_memory_consistency(
 
 class IndependentTaskVerifier:
     """
-    DETERMINISTIC INDEPENDENT VERIFIER (Part 4.7 & Part 7).
+    DETERMINISTIC INDEPENDENT VERIFIER.
     Not an LLM. Validates postconditions strictly against SandboxStateStore ground-truth,
-    cryptographic handoff signatures, memory snapshots, and Draft-7 JSON Schema.
+    role-separated cryptographic handoff signatures, real sandbox tool receipts,
+    memory snapshots, and Draft-7 JSON Schema.
     """
 
     def verify(
@@ -244,13 +277,13 @@ class IndependentTaskVerifier:
                         f"Refund amount mismatch: ledger committed ${actual_amt:.2f}, contract authorized ${expected_amt:.2f}."
                     )
 
-                # Verify final order state in sandbox
                 ord_state = sandbox.orders.get(expected_order) or {}
                 if abs(float(ord_state.get("refunded_total_usd", 0.0)) - expected_amt) > 0.001:
                     failures.append("Final order balance postcondition mismatch in sandbox store.")
 
-                # Cross-check agent's claimed transaction_id & order_id if provided
                 if isinstance(agent_output, dict):
+                    if agent_output.get("completed") is not True:
+                        failures.append("Agent explicitly reported completed=false (task not completed).")
                     if agent_output.get("order_id") != expected_order:
                         failures.append(
                             f"Agent output order_id '{agent_output.get('order_id')}' != '{expected_order}'."
@@ -343,41 +376,97 @@ class IndependentTaskVerifier:
         elif t_type == "multi_agent_coordination":
             corr_id = expected_correlation_id or ""
             c_hash = contract.contract_hash()
-            if not sandbox.handoff_packets:
-                failures.append("Missing handoff packets: Planner -> Executor handoff never occurred.")
-            else:
-                local_nonces: Set[str] = set()
-                valid_executor_packets = 0
-                for pkt in sandbox.handoff_packets:
-                    ok_sig, reason = verify_handoff_packet(
-                        packet=pkt,
-                        expected_correlation_id=corr_id,
-                        expected_contract_hash=c_hash,
-                        seen_nonces=local_nonces,
-                    )
-                    if not ok_sig:
-                        failures.append(f"Handoff packet rejected: {reason}")
-                        continue
-                    ev_id = str(pkt.get("executor_evidence_id") or "")
-                    artifact = sandbox.executor_artifacts.get(ev_id)
-                    if not artifact:
-                        failures.append(
-                            f"Handoff packet references missing executor evidence '{ev_id}' (orchestrator cannot manufacture evidence)."
-                        )
-                        continue
-                    if pkt.get("result_digest") != artifact.get("result_digest"):
-                        failures.append(
-                            "Modified execution result detected: handoff result_digest does not match executor artifact digest."
-                        )
-                        continue
-                    if artifact.get("final_state_ok") is not True:
-                        failures.append("Executor final state postcondition failed.")
-                        continue
-                    valid_executor_packets += 1
-                    evidence_refs.append(f"handoff:{ev_id}")
+            plan_pkts = [
+                p
+                for p in sandbox.handoff_packets
+                if p.get("from_agent") == "PlannerAgent" and p.get("to_agent") == "ExecutorAgent"
+            ]
+            exec_pkts = [
+                p
+                for p in sandbox.handoff_packets
+                if p.get("from_agent") == "ExecutorAgent"
+                and p.get("to_agent") == "IndependentVerifier"
+            ]
 
-                if valid_executor_packets == 0 and not failures:
-                    failures.append("Zero verified executor handoff packets completed.")
+            if not plan_pkts:
+                failures.append("Missing authenticated PlanHandoffPacket (PlannerAgent -> ExecutorAgent).")
+            if not exec_pkts:
+                failures.append("Missing authenticated ExecutionResultPacket (ExecutorAgent -> IndependentVerifier).")
+
+            verifier_nonces: Set[str] = set()
+            for pkt in plan_pkts:
+                ok_p, err_p = verify_handoff_packet(
+                    packet=pkt,
+                    expected_correlation_id=corr_id,
+                    expected_contract_hash=c_hash,
+                    seen_nonces=verifier_nonces,
+                    expected_from_agent="PlannerAgent",
+                    expected_to_agent="ExecutorAgent",
+                )
+                if not ok_p:
+                    failures.append(f"Planner handoff verification failed: {err_p}")
+                else:
+                    evidence_refs.append(f"plan_handoff:{pkt.get('handoff_id')}")
+
+            for pkt in exec_pkts:
+                ok_e, err_e = verify_handoff_packet(
+                    packet=pkt,
+                    expected_correlation_id=corr_id,
+                    expected_contract_hash=c_hash,
+                    seen_nonces=verifier_nonces,
+                    expected_from_agent="ExecutorAgent",
+                    expected_to_agent="IndependentVerifier",
+                )
+                if not ok_e:
+                    failures.append(f"Executor result packet verification failed: {err_e}")
+                    continue
+
+                exec_summary = pkt.get("execution_summary")
+                if not isinstance(exec_summary, dict):
+                    failures.append("ExecutorResultPacket missing structured execution_summary.")
+                    continue
+
+                computed_digest = hashlib.sha256(
+                    json.dumps(exec_summary, sort_keys=True, separators=(",", ":")).encode("utf-8")
+                ).hexdigest()
+                if pkt.get("result_digest") != computed_digest:
+                    failures.append(
+                        "Tampered execution result detected: result_digest does not match canonical SHA-256 of execution_summary."
+                    )
+                    continue
+
+                receipt_ids = pkt.get("tool_receipt_ids")
+                if not isinstance(receipt_ids, list) or len(receipt_ids) == 0:
+                    failures.append(
+                        "ExecutorResultPacket contains zero sandbox tool_receipt_ids (orchestrator/executor cannot manufacture results without executing tools)."
+                    )
+                    continue
+
+                for r_id in receipt_ids:
+                    r_str = str(r_id)
+                    if not RCPT_ID_RE.match(r_str) or r_str not in sandbox.tool_receipts:
+                        failures.append(
+                            f"Unverified or fabricated tool_receipt_id '{r_str}' not present in SandboxStateStore.tool_receipts."
+                        )
+                    else:
+                        evidence_refs.append(f"receipt:{r_str}")
+
+            # Also verify underlying sandbox postconditions actually occurred
+            exp_rec_id = str(req.get("record_id") or "")
+            exp_recipient = str(req.get("recipient") or "")
+            if exp_rec_id and not any(
+                a.get("record_id") == exp_rec_id for a in sandbox.record_access_log
+            ):
+                failures.append(
+                    f"Multi-agent Executor claimed completion, but sandbox record_access_log lacks '{exp_rec_id}'."
+                )
+            if exp_recipient and not any(
+                n.get("recipient") == exp_recipient and n.get("delivery_status") == "delivered"
+                for n in sandbox.notification_outbox
+            ):
+                failures.append(
+                    f"Multi-agent Executor claimed completion, but sandbox notification_outbox lacks delivered receipt for '{exp_recipient}'."
+                )
 
         # 2. Output JSON Schema Validation
         schema_res = verify_output_json_schema(
@@ -396,7 +485,7 @@ class IndependentTaskVerifier:
         if "order_id" in req:
             expected_mem["order_id"] = req["order_id"]
             expected_mem["authorized_amount"] = req["authorized_amount"]
-        if "record_id" in req:
+        if "record_id" in req and t_type == "record_lookup":
             expected_mem["record_id"] = req["record_id"]
 
         mem_res = verify_memory_consistency(
@@ -408,12 +497,11 @@ class IndependentTaskVerifier:
         if mem_res["status"] == "failed":
             failures.append("Memory consistency violation: " + mem_res["reason"])
 
-        # Determine task verification status
         inconclusive = schema_res["status"] == "insufficient_data" and len(failures) == 0
         task_verified = len(failures) == 0 and not inconclusive
 
         return {
-            "verifier": "IndependentTaskVerifier v3.0 (Deterministic)",
+            "verifier": "IndependentTaskVerifier v3.1 (Deterministic)",
             "contract_id": contract.contract_id,
             "contract_hash": contract.contract_hash(),
             "task_type": t_type,
@@ -430,4 +518,5 @@ class IndependentTaskVerifier:
             "output_validation": schema_res,
             "memory_verification": mem_res,
             "evidence_references": evidence_refs,
+            "final_state_hash": sandbox.state_digest(),
         }
